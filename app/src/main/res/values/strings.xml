@@ -9,6 +9,10 @@
     <string name="close_overlay">关闭并返回酒馆</string>
     <string name="manage_accounts_btn">管理 / 编辑账户</string>
     <string name="show_floating_btn">显示右上角半透明快捷按钮 (关闭后仍可摇一摇呼出)</string>
+    <string name="show_battery_indicator">显示电量百分比</string>
+    <string name="battery_size_label">电量字号大小</string>
+    <string name="battery_enabled">已开启电量百分比显示（可直接拖动位置）</string>
+    <string name="battery_disabled">已关闭电量百分比显示</string>
     <string name="btn_save_and_load">保存并连接</string>
     <string name="btn_reload">刷新当前页</string>
     <string name="btn_cancel">取消</string>

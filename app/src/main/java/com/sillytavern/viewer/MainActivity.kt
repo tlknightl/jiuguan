@@ -3,9 +3,11 @@ package com.sillytavern.viewer
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
+import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -13,6 +15,7 @@ import android.hardware.SensorEventListener
 import android.hardware.SensorManager
 import android.net.Uri
 import android.net.http.SslError
+import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
@@ -22,7 +25,9 @@ import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
 import android.util.Base64
+import android.util.TypedValue
 import android.view.LayoutInflater
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.WindowManager
@@ -48,6 +53,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
@@ -56,6 +62,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.content.ContextCompat
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -79,6 +86,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
 
+        // 极简可拖动电量百分比浮标持久化键与字号范围
+        private const val KEY_SHOW_BATTERY = "show_battery_indicator"
+        private const val KEY_BATTERY_SIZE_SP = "battery_size_sp"
+        private const val KEY_BATTERY_POS_X_RATIO = "battery_pos_x_ratio"
+        private const val KEY_BATTERY_POS_Y_RATIO = "battery_pos_y_ratio"
+        private const val BATTERY_MIN_SIZE_SP = 8
+        private const val BATTERY_MAX_SIZE_SP = 22
+        private const val BATTERY_DEFAULT_SIZE_SP = 10
+
         // 多账户密码管理与免解锁自动填入持久化键
         private const val KEY_SAVED_ACCOUNTS_JSON = "saved_accounts_json"
         private const val KEY_DEFAULT_ACCOUNT_USER = "default_account_user"
@@ -98,6 +114,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var webView: WebView
     private lateinit var progressBar: ProgressBar
     private lateinit var btnQuickSettings: TextView
+    private lateinit var tvBatteryIndicator: TextView
+
+    // 电量变化监听与浮标布局尺寸记录
+    private var isBatteryReceiverRegistered = false
+    private var lastBatteryRootWidth = 0
+    private var lastBatteryRootHeight = 0
+    private val batteryReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            updateBatteryFromIntent(intent)
+        }
+    }
 
     // 站外网页浮层（第二层 WebView）：跳转站外链接时用它打开，酒馆主页面完全不会被顶掉、返回时也不会刷新
     private lateinit var overlayContainer: FrameLayout
@@ -178,6 +205,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         webView = findViewById(R.id.webView)
         progressBar = findViewById(R.id.progressBar)
         btnQuickSettings = findViewById(R.id.btnQuickSettings)
+        tvBatteryIndicator = findViewById(R.id.tvBatteryIndicator)
         overlayContainer = findViewById(R.id.overlayContainer)
         overlayWebView = findViewById(R.id.overlayWebView)
         btnCloseOverlay = findViewById(R.id.btnCloseOverlay)
@@ -208,6 +236,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             webView.reload()
             true
         }
+
+        // 3.5 初始化极简纯数字可拖动电量百分比显示
+        setupBatteryIndicator()
 
         // 4. 初始化摇一摇传感器（随时摇晃手机也可呼出地址与常亮设置弹窗）
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
@@ -303,6 +334,162 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun applyFloatingButtonVisibility(visible: Boolean) {
         btnQuickSettings.visibility = if (visible) View.VISIBLE else View.GONE
+    }
+
+    /**
+     * 初始化极简可拖动电量百分比浮标（纯百分比数字、无图案，支持开关、实时调字号、自由拖动并记忆位置）
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupBatteryIndicator() {
+        val showBattery = prefs.getBoolean(KEY_SHOW_BATTERY, true)
+        val sizeSp = prefs.getInt(KEY_BATTERY_SIZE_SP, BATTERY_DEFAULT_SIZE_SP)
+            .coerceIn(BATTERY_MIN_SIZE_SP, BATTERY_MAX_SIZE_SP)
+
+        applyBatteryTextSize(sizeSp)
+        applyBatteryVisibility(showBattery)
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+
+        tvBatteryIndicator.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = view.x
+                    startY = view.y
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
+                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
+                    val newX = (startX + (event.rawX - downRawX)).coerceIn(0f, maxX)
+                    val newY = (startY + (event.rawY - downRawY)).coerceIn(0f, maxY)
+                    view.x = newX
+                    view.y = newY
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
+                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
+                    val xRatio = if (maxX > 0f) (view.x / maxX).coerceIn(0f, 1f) else 0f
+                    val yRatio = if (maxY > 0f) (view.y / maxY).coerceIn(0f, 1f) else 0f
+                    prefs.edit()
+                        .putFloat(KEY_BATTERY_POS_X_RATIO, xRatio)
+                        .putFloat(KEY_BATTERY_POS_Y_RATIO, yRatio)
+                        .apply()
+                    true
+                }
+
+                else -> false
+            }
+        }
+
+        // 在根容器首次完成布局或横竖屏切换导致宽高变化时，自动还原并限制浮标位置在屏幕内
+        rootContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
+            val w = rootContainer.width
+            val h = rootContainer.height
+            if (w > 0 && h > 0 && (w != lastBatteryRootWidth || h != lastBatteryRootHeight)) {
+                lastBatteryRootWidth = w
+                lastBatteryRootHeight = h
+                tvBatteryIndicator.post { applySavedBatteryPosition() }
+            }
+        }
+    }
+
+    private fun applyBatteryVisibility(visible: Boolean) {
+        tvBatteryIndicator.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            registerBatteryReceiver()
+            tvBatteryIndicator.post { applySavedBatteryPosition() }
+        } else {
+            unregisterBatteryReceiver()
+        }
+    }
+
+    private fun applyBatteryTextSize(sizeSp: Int) {
+        val clamped = sizeSp.coerceIn(BATTERY_MIN_SIZE_SP, BATTERY_MAX_SIZE_SP)
+        tvBatteryIndicator.setTextSize(TypedValue.COMPLEX_UNIT_SP, clamped.toFloat())
+        tvBatteryIndicator.post { clampBatteryIndicatorIntoBounds() }
+    }
+
+    private fun applySavedBatteryPosition() {
+        val rootW = rootContainer.width
+        val rootH = rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+
+        val maxX = (rootW - tvBatteryIndicator.width).coerceAtLeast(0).toFloat()
+        val maxY = (rootH - tvBatteryIndicator.height).coerceAtLeast(0).toFloat()
+
+        if (prefs.contains(KEY_BATTERY_POS_X_RATIO) && prefs.contains(KEY_BATTERY_POS_Y_RATIO)) {
+            val xRatio = prefs.getFloat(KEY_BATTERY_POS_X_RATIO, 0f).coerceIn(0f, 1f)
+            val yRatio = prefs.getFloat(KEY_BATTERY_POS_Y_RATIO, 0f).coerceIn(0f, 1f)
+            tvBatteryIndicator.x = (xRatio * maxX).coerceIn(0f, maxX)
+            tvBatteryIndicator.y = (yRatio * maxY).coerceIn(0f, maxY)
+        } else {
+            // 默认放在左上角不显眼位置（避开右上角小齿轮）
+            tvBatteryIndicator.x = dp(10).toFloat().coerceIn(0f, maxX)
+            tvBatteryIndicator.y = dp(14).toFloat().coerceIn(0f, maxY)
+        }
+    }
+
+    private fun clampBatteryIndicatorIntoBounds() {
+        val rootW = rootContainer.width
+        val rootH = rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+        val maxX = (rootW - tvBatteryIndicator.width).coerceAtLeast(0).toFloat()
+        val maxY = (rootH - tvBatteryIndicator.height).coerceAtLeast(0).toFloat()
+        tvBatteryIndicator.x = tvBatteryIndicator.x.coerceIn(0f, maxX)
+        tvBatteryIndicator.y = tvBatteryIndicator.y.coerceIn(0f, maxY)
+    }
+
+    private fun registerBatteryReceiver() {
+        if (isBatteryReceiverRegistered) return
+        try {
+            val stickyIntent = ContextCompat.registerReceiver(
+                this,
+                batteryReceiver,
+                IntentFilter(Intent.ACTION_BATTERY_CHANGED),
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isBatteryReceiverRegistered = true
+            updateBatteryFromIntent(stickyIntent)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterBatteryReceiver() {
+        if (!isBatteryReceiverRegistered) return
+        try {
+            unregisterReceiver(batteryReceiver)
+        } catch (_: Exception) {
+        }
+        isBatteryReceiverRegistered = false
+    }
+
+    private fun updateBatteryFromIntent(intent: Intent?) {
+        if (intent == null) return
+        val level = intent.getIntExtra(BatteryManager.EXTRA_LEVEL, -1)
+        val scale = intent.getIntExtra(BatteryManager.EXTRA_SCALE, -1)
+        if (level < 0 || scale <= 0) return
+
+        val pct = (level * 100) / scale
+        val status = intent.getIntExtra(BatteryManager.EXTRA_STATUS, -1)
+        val isCharging = status == BatteryManager.BATTERY_STATUS_CHARGING ||
+            status == BatteryManager.BATTERY_STATUS_FULL
+
+        tvBatteryIndicator.text = "$pct%"
+        // 纯文字无图案：电量 <= 20% 且未充电时柔和变红提醒，其余状态保持半透明白字
+        val color = if (pct <= 20 && !isCharging) {
+            0xE6FF6B6B.toInt()
+        } else {
+            0xB8FFFFFF.toInt()
+        }
+        tvBatteryIndicator.setTextColor(color)
     }
 
     /**
@@ -1980,6 +2167,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val switchKeepBgAlive = dialogView.findViewById<SwitchCompat>(R.id.switchKeepBgAlive)
         val switchOpenExternalBrowser = dialogView.findViewById<SwitchCompat>(R.id.switchOpenExternalBrowser)
         val switchShowFloatingBtn = dialogView.findViewById<SwitchCompat>(R.id.switchShowFloatingBtn)
+        val switchShowBattery = dialogView.findViewById<SwitchCompat>(R.id.switchShowBattery)
+        val layoutBatterySize = dialogView.findViewById<LinearLayout>(R.id.layoutBatterySize)
+        val tvBatterySizeValue = dialogView.findViewById<TextView>(R.id.tvBatterySizeValue)
+        val seekBatterySize = dialogView.findViewById<SeekBar>(R.id.seekBatterySize)
 
         fun updateAccountsSummaryText() {
             val list = loadSavedAccounts()
@@ -2017,6 +2208,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val currentShowFloating = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
         switchShowFloatingBtn.isChecked = currentShowFloating
 
+        val currentShowBattery = prefs.getBoolean(KEY_SHOW_BATTERY, true)
+        switchShowBattery.isChecked = currentShowBattery
+        layoutBatterySize.visibility = if (currentShowBattery) View.VISIBLE else View.GONE
+
+        val currentBatterySizeSp = prefs.getInt(KEY_BATTERY_SIZE_SP, BATTERY_DEFAULT_SIZE_SP)
+            .coerceIn(BATTERY_MIN_SIZE_SP, BATTERY_MAX_SIZE_SP)
+        seekBatterySize.max = BATTERY_MAX_SIZE_SP - BATTERY_MIN_SIZE_SP
+        seekBatterySize.progress = currentBatterySizeSp - BATTERY_MIN_SIZE_SP
+        tvBatterySizeValue.text = "字号：${currentBatterySizeSp}sp"
+
         // 实时切换保持屏幕常亮开关（拨动滑块立即生效并持久化保存，无需点“保存并连接”）
         switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, isChecked).apply()
@@ -2045,6 +2246,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, isChecked).apply()
             applyFloatingButtonVisibility(isChecked)
         }
+
+        // 实时切换电量百分比显示开关（拨动滑块立即生效并持久化保存）
+        switchShowBattery.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_SHOW_BATTERY, isChecked).apply()
+            layoutBatterySize.visibility = if (isChecked) View.VISIBLE else View.GONE
+            applyBatteryVisibility(isChecked)
+            val msgRes = if (isChecked) R.string.battery_enabled else R.string.battery_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        // 实时调节电量百分比字号大小（拖动进度条立即生效并持久化保存）
+        seekBatterySize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val sizeSp = BATTERY_MIN_SIZE_SP + progress
+                tvBatterySizeValue.text = "字号：${sizeSp}sp"
+                if (fromUser) {
+                    prefs.edit().putInt(KEY_BATTERY_SIZE_SP, sizeSp).apply()
+                    applyBatteryTextSize(sizeSp)
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
 
         val builder = AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
@@ -2084,12 +2309,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     return@setOnClickListener
                 }
 
+                val chosenBatterySizeSp = BATTERY_MIN_SIZE_SP + seekBatterySize.progress
                 prefs.edit()
                     .putString(KEY_SERVER_URL, normalized)
                     .putBoolean(KEY_KEEP_SCREEN_ON, switchKeepScreenOn.isChecked)
                     .putBoolean(KEY_KEEP_BG_ALIVE, switchKeepBgAlive.isChecked)
                     .putBoolean(KEY_OPEN_EXTERNAL_BROWSER, switchOpenExternalBrowser.isChecked)
                     .putBoolean(KEY_SHOW_FLOATING_BTN, switchShowFloatingBtn.isChecked)
+                    .putBoolean(KEY_SHOW_BATTERY, switchShowBattery.isChecked)
+                    .putInt(KEY_BATTERY_SIZE_SP, chosenBatterySizeSp)
                     .apply()
 
                 applyKeepScreenOn(switchKeepScreenOn.isChecked)
@@ -2098,6 +2326,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     askBatteryOptimization = switchKeepBgAlive.isChecked
                 )
                 applyFloatingButtonVisibility(switchShowFloatingBtn.isChecked)
+                applyBatteryTextSize(chosenBatterySizeSp)
+                applyBatteryVisibility(switchShowBattery.isChecked)
                 dialog.dismiss()
                 loadTavernUrl(normalized)
             }
@@ -2143,15 +2373,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         accelerometer?.let {
             sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
         }
+        if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) {
+            registerBatteryReceiver()
+        }
     }
 
     override fun onPause() {
+        unregisterBatteryReceiver()
         sensorManager?.unregisterListener(this)
         CookieManager.getInstance().flush()
         super.onPause()
     }
 
     override fun onDestroy() {
+        unregisterBatteryReceiver()
         KeepAliveService.stop(this)
         settingsDialog?.dismiss()
 

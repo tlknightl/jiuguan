@@ -38,6 +38,23 @@
         android:textColor="#E0FFFFFF"
         android:textSize="14sp" />
 
+    <!-- 极简纯数字电量百分比浮标（无图案，支持在设置中开关、调节字号大小，以及在屏幕任意位置自由拖动） -->
+    <TextView
+        android:id="@+id/tvBatteryIndicator"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:includeFontPadding="false"
+        android:padding="4dp"
+        android:shadowColor="#CC000000"
+        android:shadowDx="0"
+        android:shadowDy="1"
+        android:shadowRadius="2"
+        android:text="100%"
+        android:textColor="#B8FFFFFF"
+        android:textSize="10sp"
+        android:visibility="gone" />
+
     <!-- 站外网页浮层：单独的第二层 WebView，避免跳转把酒馆主页面顶掉导致返回时刷新 -->
     <FrameLayout
         android:id="@+id/overlayContainer"
