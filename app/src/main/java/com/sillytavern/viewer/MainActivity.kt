@@ -1492,11 +1492,113 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     setNativeInputValue(pwdInput, acc.p || '');
                 }
 
+                // 第一层隔离：检测是否已经进入 SillyTavern 主界面。
+                // 一旦进入酒馆主界面，页面内的所有密码框均属于设置/扩展插件（如“嵌入API预载体”等），绝不再扫描、挂载或抓取。
+                function isInMainTavernApp() {
+                    return !!(
+                        document.getElementById('sheld') ||
+                        document.getElementById('send_form') ||
+                        document.getElementById('top-settings-holder') ||
+                        document.getElementById('extensions_settings') ||
+                        document.getElementById('extensions_settings2') ||
+                        document.getElementById('right-nav-panel') ||
+                        document.getElementById('left-nav-panel') ||
+                        document.getElementById('user-settings-block') ||
+                        document.getElementById('chat')
+                    );
+                }
+
+                // 第二层隔离：排除扩展插件/API密钥/注册/创建/修改密码等非登录用途的密码框
+                function isExcludedNonLoginPasswordInput(pwdInput) {
+                    if (!pwdInput) return true;
+                    if (isInMainTavernApp()) return true;
+
+                    // 若输入框位于扩展、设置、抽屉或 API 区域容器内，直接排除
+                    if (pwdInput.closest('#extensions_settings, #extensions_settings2, .extension_container, .drawer-content, #rm_api_block, #api_div, #user-settings-block, .popup')) {
+                        return true;
+                    }
+
+                    // 收集输入框自身属性与关联 label 文本进行关键词过滤
+                    var labelText = '';
+                    if (pwdInput.id) {
+                        try {
+                            var lbl = document.querySelector('label[for="' + pwdInput.id.replace(/"/g, '') + '"]');
+                            if (lbl) labelText = lbl.textContent || '';
+                        } catch (e) {}
+                    }
+                    var parentLabel = pwdInput.closest('label');
+                    if (parentLabel) {
+                        labelText += ' ' + (parentLabel.textContent || '');
+                    }
+
+                    var metaText = (
+                        (pwdInput.id || '') + ' ' +
+                        (pwdInput.name || '') + ' ' +
+                        (pwdInput.placeholder || '') + ' ' +
+                        (pwdInput.getAttribute('aria-label') || '') + ' ' +
+                        labelText
+                    ).toLowerCase();
+
+                    var blockedKeywords = [
+                        'api', 'key', 'secret', 'token', 'bearer', 'proxy', 'endpoint', 'webhook',
+                        'plugin', 'extension', 'confirm', 'repeat', 'new-password', 'new_password',
+                        'register', 'signup', 'sign-up', 'create',
+                        '密钥', '令牌', '接口', '代理', '插件', '扩展', '预载', '嵌入',
+                        '确认密码', '重复密码', '新密码', '注册', '创建'
+                    ];
+                    for (var i = 0; i < blockedKeywords.length; i++) {
+                        if (metaText.indexOf(blockedKeywords[i]) !== -1) {
+                            return true;
+                        }
+                    }
+
+                    // 若同一表单/容器内存在 2 个及以上可见密码框，通常属于“创建账号/注册/修改密码（密码+确认密码）”，不按登录框处理
+                    var scope = pwdInput.closest('form') || pwdInput.parentElement?.parentElement?.parentElement || document.body;
+                    var visiblePwdCount = 0;
+                    var allPwds = scope.querySelectorAll('input[type="password"]');
+                    for (var j = 0; j < allPwds.length; j++) {
+                        if (allPwds[j].offsetParent !== null) {
+                            visiblePwdCount++;
+                        }
+                    }
+                    if (visiblePwdCount >= 2) {
+                        return true;
+                    }
+
+                    return false;
+                }
+
+                // 第三层隔离：仅在点击明确属于“登录”语义的按钮时才触发自动记住账号密码
+                function isLikelyLoginSubmitButton(btn) {
+                    if (!btn) return false;
+                    var tag = (btn.tagName || '').toUpperCase();
+                    var type = (btn.type || '').toLowerCase();
+                    if (type === 'submit') return true;
+                    if (tag !== 'BUTTON' && !(tag === 'INPUT' && type === 'button')) return false;
+
+                    var btnText = (
+                        (btn.textContent || '') + ' ' +
+                        (btn.value || '') + ' ' +
+                        (btn.id || '') + ' ' +
+                        (btn.name || '') + ' ' +
+                        (btn.getAttribute('aria-label') || '')
+                    ).toLowerCase();
+
+                    var loginKeywords = [
+                        '登录', '登入', '进入', '验证', '解锁', '确定登录',
+                        'login', 'log in', 'sign in', 'signin', 'enter', 'unlock', 'auth', 'submit'
+                    ];
+                    for (var i = 0; i < loginKeywords.length; i++) {
+                        if (btnText.indexOf(loginKeywords[i]) !== -1) {
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+
                 function attachHelperToPasswordInput(pwdInput) {
                     if (!pwdInput || pwdInput.dataset.stHelperAttached === '1') return;
-                    // 仅对可见的登录密码框挂载（跳过酒馆内部 API Key 等非登录框：若处于主界面设置面板里的 api key 框不干扰）
-                    var idAndName = ((pwdInput.id || '') + ' ' + (pwdInput.name || '') + ' ' + (pwdInput.placeholder || '')).toLowerCase();
-                    if (idAndName.indexOf('api') !== -1 || idAndName.indexOf('key') !== -1 || idAndName.indexOf('secret') !== -1 || idAndName.indexOf('token') !== -1) {
+                    if (isExcludedNonLoginPasswordInput(pwdInput)) {
                         return;
                     }
 
@@ -1637,9 +1739,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         }
                     });
 
-                    // 捕获用户提交登录动作（表单 submit、回车键、点击登录按钮），自动保存账号和密码
+                    // 捕获用户提交登录动作（表单 submit、回车键、点击明确的登录按钮），自动保存账号和密码
                     function tryCaptureAndSave() {
                         if (!cbRemember.checked) return;
+                        if (isInMainTavernApp()) return;
                         var pVal = pwdInput.value || '';
                         if (!pVal) return;
                         var uInput = findUsernameInputForPassword(pwdInput);
@@ -1663,12 +1766,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     scope.addEventListener('click', function(e) {
                         var t = e.target;
                         while (t && t !== scope) {
-                            var tag = (t.tagName || '').toUpperCase();
-                            var type = (t.type || '').toLowerCase();
-                            if (tag === 'BUTTON' || (tag === 'INPUT' && (type === 'submit' || type === 'button'))) {
-                                if (t !== btnFill && t !== btnManage) {
-                                    tryCaptureAndSave();
-                                }
+                            if (t !== btnFill && t !== btnManage && isLikelyLoginSubmitButton(t)) {
+                                tryCaptureAndSave();
                                 break;
                             }
                             t = t.parentElement;
@@ -1677,6 +1776,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 function scanPasswordInputs() {
+                    // 已经进入酒馆主界面后彻底停止扫描，并移除任何历史残留条，避免影响扩展插件
+                    if (isInMainTavernApp()) {
+                        var staleBars = document.querySelectorAll('.__st_account_helper_bar');
+                        for (var k = 0; k < staleBars.length; k++) {
+                            if (staleBars[k].parentNode) {
+                                staleBars[k].parentNode.removeChild(staleBars[k]);
+                            }
+                        }
+                        return;
+                    }
                     var pwdInputs = document.querySelectorAll('input[type="password"]');
                     for (var i = 0; i < pwdInputs.length; i++) {
                         var inp = pwdInputs[i];
