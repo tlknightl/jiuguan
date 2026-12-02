@@ -19,16 +19,22 @@ import android.os.BatteryManager
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
+import android.text.SpannableString
+import android.text.Spanned
+import android.text.style.RelativeSizeSpan
 import android.util.Base64
 import android.util.TypedValue
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
 import android.webkit.CookieManager
@@ -72,8 +78,10 @@ import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
 import java.text.SimpleDateFormat
+import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import kotlin.math.hypot
 import kotlin.math.sqrt
 
 class MainActivity : AppCompatActivity(), SensorEventListener {
@@ -83,8 +91,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_KEEP_BG_ALIVE = "keep_bg_alive"
+        private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
+
+        // 设置面板呼出方式（三者可多选，但至少保留一项）
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
+        private const val KEY_TRIGGER_SHAKE = "trigger_shake"
+        private const val KEY_TRIGGER_TRIPLE_TAP = "trigger_triple_tap"
 
         // 极简可拖动电量百分比浮标持久化键与字号范围
         private const val KEY_SHOW_BATTERY = "show_battery_indicator"
@@ -94,6 +107,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val BATTERY_MIN_SIZE_SP = 8
         private const val BATTERY_MAX_SIZE_SP = 22
         private const val BATTERY_DEFAULT_SIZE_SP = 10
+
+        // 极简可拖动时间浮标持久化键与字号范围
+        private const val KEY_SHOW_TIME = "show_time_indicator"
+        private const val KEY_TIME_12H_FORMAT = "time_12h_format"
+        private const val KEY_TIME_SIZE_SP = "time_size_sp"
+        private const val KEY_TIME_POS_X_RATIO = "time_pos_x_ratio"
+        private const val KEY_TIME_POS_Y_RATIO = "time_pos_y_ratio"
+        private const val TIME_MIN_SIZE_SP = 8
+        private const val TIME_MAX_SIZE_SP = 22
+        private const val TIME_DEFAULT_SIZE_SP = 10
 
         // 多账户密码管理与免解锁自动填入持久化键
         private const val KEY_SAVED_ACCOUNTS_JSON = "saved_accounts_json"
@@ -115,14 +138,41 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var progressBar: ProgressBar
     private lateinit var btnQuickSettings: TextView
     private lateinit var tvBatteryIndicator: TextView
+    private lateinit var tvTimeIndicator: TextView
+
+    private val mainHandler = Handler(Looper.getMainLooper())
+    private var isActivityResumed = false
+
+    // 侧滑/三键返回抑制顶部状态栏弹出相关状态
+    private var lastTopEdgeTouchTime = 0L
+    private val rehideSystemBarsRunnable = Runnable { hideSystemBars() }
+
+    // 屏幕三连击呼出设置状态
+    private var touchSlopPx = 24
+    private var tapDownX = 0f
+    private var tapDownY = 0f
+    private var tapDownTime = 0L
+    private var tapMoved = false
+    private var tripleTapCount = 0
+    private var lastTapUpTime = 0L
+    private var lastTapUpX = 0f
+    private var lastTapUpY = 0f
 
     // 电量变化监听与浮标布局尺寸记录
     private var isBatteryReceiverRegistered = false
-    private var lastBatteryRootWidth = 0
-    private var lastBatteryRootHeight = 0
+    private var lastOverlayRootWidth = 0
+    private var lastOverlayRootHeight = 0
     private val batteryReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
             updateBatteryFromIntent(intent)
+        }
+    }
+
+    // 时间每分钟变化监听
+    private var isTimeReceiverRegistered = false
+    private val timeReceiver = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            updateFloatingTimeText()
         }
     }
 
@@ -201,14 +251,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
         progressBar = findViewById(R.id.progressBar)
         btnQuickSettings = findViewById(R.id.btnQuickSettings)
         tvBatteryIndicator = findViewById(R.id.tvBatteryIndicator)
+        tvTimeIndicator = findViewById(R.id.tvTimeIndicator)
         overlayContainer = findViewById(R.id.overlayContainer)
         overlayWebView = findViewById(R.id.overlayWebView)
         btnCloseOverlay = findViewById(R.id.btnCloseOverlay)
+
+        // 兜底校验：至少保留一种设置呼出方式（小齿轮 / 摇一摇 / 三连击）
+        ensureAtLeastOneTriggerEnabled()
 
         // 站外网页浮层：关闭按钮 + 独立 WebView
         btnCloseOverlay.setOnClickListener { closeOverlayPage() }
@@ -237,10 +292,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             true
         }
 
-        // 3.5 初始化极简纯数字可拖动电量百分比显示
+        // 3.5 初始化极简纯数字可拖动电量百分比显示 & 时间显示
         setupBatteryIndicator()
+        setupTimeIndicator()
+        setupFloatingIndicatorsBoundsWatcher()
 
-        // 4. 初始化摇一摇传感器（随时摇晃手机也可呼出地址与常亮设置弹窗）
+        // 4. 初始化摇一摇传感器（是否启用由设置中的“摇一摇手机呼出设置”开关控制）
         sensorManager = getSystemService(Context.SENSOR_SERVICE) as? SensorManager
         accelerometer = sensorManager?.getDefaultSensor(Sensor.TYPE_ACCELEROMETER)
 
@@ -262,7 +319,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     /**
      * 沉浸式全屏 + 软键盘自动顶起页面（adjustResize 兼容实现）
-     * 解决 Android 全屏模式下 adjustResize 失效导致软键盘遮挡 SillyTavern 底部聊天输入框的经典问题。
+     * 同时抑制侧滑返回 / 三键导航等非顶部下拉操作引起的系统顶部状态栏弹出联动。
      */
     private fun setupImmersiveFullscreenAndKeyboardResize() {
         hideSystemBars()
@@ -276,6 +333,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (view.paddingBottom != bottomPadding) {
                 view.setPadding(0, 0, 0, bottomPadding)
             }
+
+            // 若顶部状态栏/底部导航栏在非顶部下拉场景下意外弹出（例如侧滑返回或点击三键导航），立即压回隐藏
+            val statusVisible = windowInsets.isVisible(WindowInsetsCompat.Type.statusBars())
+            val navVisible = windowInsets.isVisible(WindowInsetsCompat.Type.navigationBars())
+            if ((statusVisible || navVisible) && hasWindowFocus()) {
+                val sinceTopTouch = SystemClock.elapsedRealtime() - lastTopEdgeTouchTime
+                if (sinceTopTouch > 1000L) {
+                    mainHandler.removeCallbacks(rehideSystemBarsRunnable)
+                    mainHandler.post(rehideSystemBarsRunnable)
+                }
+            }
             WindowInsetsCompat.CONSUMED
         }
     }
@@ -287,10 +355,135 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         controller.hide(WindowInsetsCompat.Type.systemBars())
     }
 
+    /**
+     * 触发侧滑返回或三键返回后，立即并分阶段重新压回顶部状态栏与底部导航栏，
+     * 最大程度切断“侧滑/三键返回 -> 顺带弹起顶部时间电量栏”的联动。
+     */
+    private fun suppressSystemBarsAfterBack() {
+        mainHandler.removeCallbacks(rehideSystemBarsRunnable)
+        hideSystemBars()
+        mainHandler.postDelayed(rehideSystemBarsRunnable, 60L)
+        mainHandler.postDelayed(rehideSystemBarsRunnable, 180L)
+        mainHandler.postDelayed(rehideSystemBarsRunnable, 380L)
+    }
+
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus) {
             hideSystemBars()
+        }
+    }
+
+    /**
+     * 全局触摸分发：
+     * 1. 记录是否从屏幕最顶部下滑（用于区分主动拉通知栏 vs 侧滑/三键误弹顶栏）；
+     * 2. 当开启“三连击屏幕呼出设置”时，在不干扰 WebView 正常点击与滚动的前提下识别快速三连击。
+     */
+    override fun dispatchTouchEvent(ev: MotionEvent): Boolean {
+        if (ev.actionMasked == MotionEvent.ACTION_DOWN && ev.rawY <= dp(36)) {
+            lastTopEdgeTouchTime = SystemClock.elapsedRealtime()
+        }
+
+        if (prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false) && settingsDialog?.isShowing != true) {
+            handleTripleTapObservation(ev)
+        }
+
+        return super.dispatchTouchEvent(ev)
+    }
+
+    private fun isPointInsideVisibleView(view: View, rawX: Float, rawY: Float): Boolean {
+        if (view.visibility != View.VISIBLE) return false
+        val loc = IntArray(2)
+        view.getLocationOnScreen(loc)
+        val x = rawX.toInt()
+        val y = rawY.toInt()
+        return x >= loc[0] && x <= loc[0] + view.width &&
+            y >= loc[1] && y <= loc[1] + view.height
+    }
+
+    private fun handleTripleTapObservation(ev: MotionEvent) {
+        when (ev.actionMasked) {
+            MotionEvent.ACTION_DOWN -> {
+                if (ev.pointerCount > 1 ||
+                    isPointInsideVisibleView(btnQuickSettings, ev.rawX, ev.rawY) ||
+                    isPointInsideVisibleView(tvBatteryIndicator, ev.rawX, ev.rawY) ||
+                    isPointInsideVisibleView(tvTimeIndicator, ev.rawX, ev.rawY) ||
+                    isPointInsideVisibleView(btnCloseOverlay, ev.rawX, ev.rawY)
+                ) {
+                    tapMoved = true
+                    tripleTapCount = 0
+                    return
+                }
+                tapDownX = ev.rawX
+                tapDownY = ev.rawY
+                tapDownTime = SystemClock.elapsedRealtime()
+                tapMoved = false
+            }
+
+            MotionEvent.ACTION_POINTER_DOWN -> {
+                tapMoved = true
+                tripleTapCount = 0
+            }
+
+            MotionEvent.ACTION_MOVE -> {
+                if (!tapMoved) {
+                    val dist = hypot((ev.rawX - tapDownX).toDouble(), (ev.rawY - tapDownY).toDouble())
+                    if (dist > touchSlopPx) {
+                        tapMoved = true
+                        tripleTapCount = 0
+                    }
+                }
+            }
+
+            MotionEvent.ACTION_UP -> {
+                val now = SystemClock.elapsedRealtime()
+                if (!tapMoved && (now - tapDownTime) <= 260L) {
+                    val distFromLast = hypot(
+                        (ev.rawX - lastTapUpX).toDouble(),
+                        (ev.rawY - lastTapUpY).toDouble()
+                    )
+                    if (tripleTapCount > 0 && (now - lastTapUpTime) <= 420L && distFromLast <= dp(44)) {
+                        tripleTapCount++
+                    } else {
+                        tripleTapCount = 1
+                    }
+                    lastTapUpTime = now
+                    lastTapUpX = ev.rawX
+                    lastTapUpY = ev.rawY
+
+                    if (tripleTapCount >= 3) {
+                        tripleTapCount = 0
+                        mainHandler.post { showSettingsDialog(isFirstLaunch = false) }
+                    }
+                } else {
+                    tripleTapCount = 0
+                }
+            }
+
+            MotionEvent.ACTION_CANCEL -> {
+                tapMoved = true
+                tripleTapCount = 0
+            }
+        }
+    }
+
+    private fun ensureAtLeastOneTriggerEnabled() {
+        val hasGear = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
+        val hasShake = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
+        val hasTripleTap = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
+        if (!hasGear && !hasShake && !hasTripleTap) {
+            prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, true).apply()
+        }
+    }
+
+    private fun updateShakeSensorRegistration() {
+        val enableShake = isActivityResumed && prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
+        if (enableShake) {
+            accelerometer?.let {
+                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+            }
+        } else {
+            sensorManager?.unregisterListener(this)
         }
     }
 
@@ -388,17 +581,189 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 else -> false
             }
         }
+    }
 
-        // 在根容器首次完成布局或横竖屏切换导致宽高变化时，自动还原并限制浮标位置在屏幕内
+    /**
+     * 初始化极简可拖动时间浮标（无图案，支持 12小时制小am/pm 与 24小时制切换、调节字号、自由拖动并记忆位置）
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupTimeIndicator() {
+        val showTime = prefs.getBoolean(KEY_SHOW_TIME, true)
+        val sizeSp = prefs.getInt(KEY_TIME_SIZE_SP, TIME_DEFAULT_SIZE_SP)
+            .coerceIn(TIME_MIN_SIZE_SP, TIME_MAX_SIZE_SP)
+
+        applyTimeTextSize(sizeSp)
+        updateFloatingTimeText()
+        applyTimeVisibility(showTime)
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+
+        tvTimeIndicator.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = view.x
+                    startY = view.y
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
+                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
+                    val newX = (startX + (event.rawX - downRawX)).coerceIn(0f, maxX)
+                    val newY = (startY + (event.rawY - downRawY)).coerceIn(0f, maxY)
+                    view.x = newX
+                    view.y = newY
+                    true
+                }
+
+                MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
+                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
+                    val xRatio = if (maxX > 0f) (view.x / maxX).coerceIn(0f, 1f) else 0f
+                    val yRatio = if (maxY > 0f) (view.y / maxY).coerceIn(0f, 1f) else 0f
+                    prefs.edit()
+                        .putFloat(KEY_TIME_POS_X_RATIO, xRatio)
+                        .putFloat(KEY_TIME_POS_Y_RATIO, yRatio)
+                        .apply()
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    /**
+     * 在根容器首次完成布局或横竖屏切换导致宽高变化时，统一还原电量与时间两个浮标的位置并限制在屏幕内
+     */
+    private fun setupFloatingIndicatorsBoundsWatcher() {
         rootContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
             val w = rootContainer.width
             val h = rootContainer.height
-            if (w > 0 && h > 0 && (w != lastBatteryRootWidth || h != lastBatteryRootHeight)) {
-                lastBatteryRootWidth = w
-                lastBatteryRootHeight = h
+            if (w > 0 && h > 0 && (w != lastOverlayRootWidth || h != lastOverlayRootHeight)) {
+                lastOverlayRootWidth = w
+                lastOverlayRootHeight = h
                 tvBatteryIndicator.post { applySavedBatteryPosition() }
+                tvTimeIndicator.post { applySavedTimePosition() }
             }
         }
+    }
+
+    private fun applyTimeVisibility(visible: Boolean) {
+        tvTimeIndicator.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            updateFloatingTimeText()
+            registerTimeReceiver()
+            tvTimeIndicator.post { applySavedTimePosition() }
+        } else {
+            unregisterTimeReceiver()
+        }
+    }
+
+    private fun applyTimeTextSize(sizeSp: Int) {
+        val clamped = sizeSp.coerceIn(TIME_MIN_SIZE_SP, TIME_MAX_SIZE_SP)
+        tvTimeIndicator.setTextSize(TypedValue.COMPLEX_UNIT_SP, clamped.toFloat())
+        tvTimeIndicator.post { clampTimeIndicatorIntoBounds() }
+    }
+
+    private fun applySavedTimePosition() {
+        val rootW = rootContainer.width
+        val rootH = rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+
+        val maxX = (rootW - tvTimeIndicator.width).coerceAtLeast(0).toFloat()
+        val maxY = (rootH - tvTimeIndicator.height).coerceAtLeast(0).toFloat()
+
+        if (prefs.contains(KEY_TIME_POS_X_RATIO) && prefs.contains(KEY_TIME_POS_Y_RATIO)) {
+            val xRatio = prefs.getFloat(KEY_TIME_POS_X_RATIO, 0f).coerceIn(0f, 1f)
+            val yRatio = prefs.getFloat(KEY_TIME_POS_Y_RATIO, 0f).coerceIn(0f, 1f)
+            tvTimeIndicator.x = (xRatio * maxX).coerceIn(0f, maxX)
+            tvTimeIndicator.y = (yRatio * maxY).coerceIn(0f, maxY)
+        } else {
+            // 默认放在左上角电量百分比右侧，互不遮挡
+            tvTimeIndicator.x = dp(48).toFloat().coerceIn(0f, maxX)
+            tvTimeIndicator.y = dp(14).toFloat().coerceIn(0f, maxY)
+        }
+    }
+
+    private fun clampTimeIndicatorIntoBounds() {
+        val rootW = rootContainer.width
+        val rootH = rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+        val maxX = (rootW - tvTimeIndicator.width).coerceAtLeast(0).toFloat()
+        val maxY = (rootH - tvTimeIndicator.height).coerceAtLeast(0).toFloat()
+        tvTimeIndicator.x = tvTimeIndicator.x.coerceIn(0f, maxX)
+        tvTimeIndicator.y = tvTimeIndicator.y.coerceIn(0f, maxY)
+    }
+
+    private fun registerTimeReceiver() {
+        if (isTimeReceiverRegistered) return
+        try {
+            val filter = IntentFilter().apply {
+                addAction(Intent.ACTION_TIME_TICK)
+                addAction(Intent.ACTION_TIME_CHANGED)
+                addAction(Intent.ACTION_TIMEZONE_CHANGED)
+            }
+            ContextCompat.registerReceiver(
+                this,
+                timeReceiver,
+                filter,
+                ContextCompat.RECEIVER_NOT_EXPORTED
+            )
+            isTimeReceiverRegistered = true
+            updateFloatingTimeText()
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun unregisterTimeReceiver() {
+        if (!isTimeReceiverRegistered) return
+        try {
+            unregisterReceiver(timeReceiver)
+        } catch (_: Exception) {
+        }
+        isTimeReceiverRegistered = false
+    }
+
+    /**
+     * 格式化时钟文本：
+     * - 12小时制：带缩小一号的小写 am / pm（如 9:05pm 或 9:05:32pm）
+     * - 24小时制：纯数字（如 21:05 或 21:05:32）
+     */
+    private fun formatClockText(includeSeconds: Boolean, is12Hour: Boolean): CharSequence {
+        val cal = Calendar.getInstance()
+        return if (is12Hour) {
+            val pattern = if (includeSeconds) "h:mm:ss" else "h:mm"
+            val timePart = SimpleDateFormat(pattern, Locale.getDefault()).format(cal.time)
+            val suffix = if (cal.get(Calendar.AM_PM) == Calendar.AM) "am" else "pm"
+            val full = timePart + suffix
+            SpannableString(full).apply {
+                setSpan(
+                    RelativeSizeSpan(0.62f),
+                    timePart.length,
+                    full.length,
+                    Spanned.SPAN_EXCLUSIVE_EXCLUSIVE
+                )
+            }
+        } else {
+            val pattern = if (includeSeconds) "HH:mm:ss" else "HH:mm"
+            SimpleDateFormat(pattern, Locale.getDefault()).format(cal.time)
+        }
+    }
+
+    private fun formatClockDate(): String {
+        return SimpleDateFormat("M月d日 EEEE", Locale.CHINA).format(Date())
+    }
+
+    private fun updateFloatingTimeText() {
+        val is12h = prefs.getBoolean(KEY_TIME_12H_FORMAT, false)
+        tvTimeIndicator.text = formatClockText(includeSeconds = false, is12Hour = is12h)
+        tvTimeIndicator.post { clampTimeIndicatorIntoBounds() }
     }
 
     private fun applyBatteryVisibility(visible: Boolean) {
@@ -494,13 +859,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     /**
      * 拦截系统返回键和全面屏侧滑返回手势：
+     * 0. 触发返回时立即抑制顶部状态栏/导航栏联动弹起；
      * 1. 若站外网页浮层正在显示：浮层内部可后退就后退，不能后退就关闭浮层回到酒馆（酒馆主页面不会被刷新）；
-     * 2. 否则若酒馆 WebView 自身还能后退（酒馆内部子页面），单次按下直接退回上一页；
-     * 3. 若已回到酒馆顶层页面，则需在 2 秒内连续触发两次返回才退出 App，防止打字或滑动时误触直接退出酒馆。
+     * 2. 若开启了“侧滑/返回键联动页面内返回”：优先关闭酒馆网页内的弹窗/预览/抽屉菜单等内部视图；
+     * 3. 否则若酒馆 WebView 自身还能后退（酒馆内部子页面），单次按下直接退回上一页；
+     * 4. 若已回到酒馆顶层主界面，则需在 2 秒内连续触发两次返回才退出 App，防止打字或滑动时误触直接退出酒馆。
      */
     private fun setupBackPressInterceptor() {
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
+                suppressSystemBarsAfterBack()
+
                 if (isOverlayShowing()) {
                     if (overlayWebView.canGoBack()) {
                         overlayWebView.goBack()
@@ -509,23 +878,146 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     return
                 }
-                if (webView.canGoBack()) {
-                    webView.goBack()
-                    return
-                }
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastBackPressTime < EXIT_CONFIRM_INTERVAL_MS) {
-                    finish()
+
+                if (prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)) {
+                    tryInPageBack { handled ->
+                        if (!handled) {
+                            handleStandardBackFallback()
+                        }
+                    }
                 } else {
-                    lastBackPressTime = now
-                    Toast.makeText(
-                        this@MainActivity,
-                        getString(R.string.back_exit_toast),
-                        Toast.LENGTH_SHORT
-                    ).show()
+                    handleStandardBackFallback()
                 }
             }
         })
+    }
+
+    private fun handleStandardBackFallback() {
+        if (webView.canGoBack()) {
+            webView.goBack()
+            return
+        }
+        val now = SystemClock.elapsedRealtime()
+        if (now - lastBackPressTime < EXIT_CONFIRM_INTERVAL_MS) {
+            finish()
+        } else {
+            lastBackPressTime = now
+            Toast.makeText(
+                this@MainActivity,
+                getString(R.string.back_exit_toast),
+                Toast.LENGTH_SHORT
+            ).show()
+        }
+    }
+
+    /**
+     * 尝试在 SillyTavern 页面内部执行一次“返回”交互（优先关闭弹窗/图片预览/抽屉/下拉菜单等），
+     * 返回 true 表示页面内已消耗此次返回，无需触发退出提示。
+     */
+    private fun tryInPageBack(onResult: (Boolean) -> Unit) {
+        val js = """
+            (function() {
+                function isVisible(el) {
+                    if (!el) return false;
+                    var style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+                        return false;
+                    }
+                    var rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }
+
+                // 1. 优先关闭现代 SillyTavern 的原生 <dialog open> 弹窗（按栈顶倒序）
+                var openDialogs = document.querySelectorAll('dialog[open]');
+                if (openDialogs.length > 0) {
+                    var topDialog = openDialogs[openDialogs.length - 1];
+                    if (isVisible(topDialog)) {
+                        var closeBtn = topDialog.querySelector('.popup-button-cancel, .popup-button-close, .popup_close, [data-result="0"]');
+                        if (closeBtn && isVisible(closeBtn)) {
+                            closeBtn.click();
+                        } else {
+                            try { topDialog.close(); } catch (e) {}
+                        }
+                        return 'handled';
+                    }
+                }
+
+                // 2. 关闭旧版弹窗、头像大图预览或图片灯箱
+                var overlaySelectors = [
+                    '.fancybox-container .fancybox-button--close',
+                    '.mfp-wrap .mfp-close',
+                    '.zoomed_avatar_container .dragClose',
+                    '.zoomed_avatar_container',
+                    '#dialogue_popup_cancel',
+                    '#shadow_select_chat_popup .popup_close',
+                    '#shadow_popup .popup_close',
+                    '#world_popup .popup_close',
+                    '#character_popup .popup_close'
+                ];
+                for (var i = 0; i < overlaySelectors.length; i++) {
+                    var el = document.querySelector(overlaySelectors[i]);
+                    if (isVisible(el)) {
+                        el.click();
+                        return 'handled';
+                    }
+                }
+
+                // 3. 若右侧角色面板内正处于角色编辑子视图，先退回角色列表
+                var backInRightPanel = document.querySelector('#rm_button_back, #character_back_button');
+                if (isVisible(backInRightPanel)) {
+                    backInRightPanel.click();
+                    return 'handled';
+                }
+
+                // 4. 关闭已展开的 SillyTavern 抽屉（设置、扩展、API、角色列表等）
+                var openDrawers = document.querySelectorAll('.drawer-content.openDrawer, #right-nav-panel.openDrawer, #left-nav-panel.openDrawer');
+                for (var j = openDrawers.length - 1; j >= 0; j--) {
+                    var drawer = openDrawers[j];
+                    if (!isVisible(drawer)) continue;
+                    var parentDrawer = drawer.closest('.drawer');
+                    var toggle = parentDrawer ? parentDrawer.querySelector('.drawer-toggle, .drawer-icon.openIcon') : null;
+                    if (!toggle && drawer.id === 'right-nav-panel') {
+                        toggle = document.getElementById('rightNavDrawerIcon');
+                    }
+                    if (!toggle && drawer.id === 'left-nav-panel') {
+                        toggle = document.getElementById('leftNavDrawerIcon');
+                    }
+                    if (toggle) {
+                        toggle.click();
+                        return 'handled';
+                    }
+                }
+
+                // 5. 关闭展开的底部选项菜单或扩展快捷菜单
+                var menus = [
+                    { box: '#options', trigger: '#options_button' },
+                    { box: '#extensionsMenu', trigger: '#extensionsMenuButton' }
+                ];
+                for (var m = 0; m < menus.length; m++) {
+                    var box = document.querySelector(menus[m].box);
+                    if (isVisible(box)) {
+                        var trig = document.querySelector(menus[m].trigger);
+                        if (trig) {
+                            trig.click();
+                        } else {
+                            box.style.display = 'none';
+                        }
+                        return 'handled';
+                    }
+                }
+
+                return 'none';
+            })();
+        """.trimIndent()
+
+        try {
+            webView.evaluateJavascript(js) { raw ->
+                val handled = raw != null && raw.contains("handled")
+                onResult(handled)
+            }
+        } catch (_: Exception) {
+            onResult(false)
+        }
     }
 
     private fun isOverlayShowing(): Boolean =
@@ -2269,17 +2761,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (settingsDialog?.isShowing == true) return
 
         val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null)
+        val tvSettingsClockTime = dialogView.findViewById<TextView>(R.id.tvSettingsClockTime)
+        val tvSettingsClockDate = dialogView.findViewById<TextView>(R.id.tvSettingsClockDate)
         val etServerUrl = dialogView.findViewById<EditText>(R.id.etServerUrl)
         val tvSavedAccountsSummary = dialogView.findViewById<TextView>(R.id.tvSavedAccountsSummary)
         val btnManageAccounts = dialogView.findViewById<Button>(R.id.btnManageAccounts)
         val switchKeepScreenOn = dialogView.findViewById<SwitchCompat>(R.id.switchKeepScreenOn)
         val switchKeepBgAlive = dialogView.findViewById<SwitchCompat>(R.id.switchKeepBgAlive)
+        val switchBackInPageNav = dialogView.findViewById<SwitchCompat>(R.id.switchBackInPageNav)
         val switchOpenExternalBrowser = dialogView.findViewById<SwitchCompat>(R.id.switchOpenExternalBrowser)
-        val switchShowFloatingBtn = dialogView.findViewById<SwitchCompat>(R.id.switchShowFloatingBtn)
         val switchShowBattery = dialogView.findViewById<SwitchCompat>(R.id.switchShowBattery)
         val layoutBatterySize = dialogView.findViewById<LinearLayout>(R.id.layoutBatterySize)
         val tvBatterySizeValue = dialogView.findViewById<TextView>(R.id.tvBatterySizeValue)
         val seekBatterySize = dialogView.findViewById<SeekBar>(R.id.seekBatterySize)
+        val switchShowTime = dialogView.findViewById<SwitchCompat>(R.id.switchShowTime)
+        val layoutTimeSize = dialogView.findViewById<LinearLayout>(R.id.layoutTimeSize)
+        val tvTimeSizeValue = dialogView.findViewById<TextView>(R.id.tvTimeSizeValue)
+        val seekTimeSize = dialogView.findViewById<SeekBar>(R.id.seekTimeSize)
+        val switchTime12h = dialogView.findViewById<SwitchCompat>(R.id.switchTime12h)
+        val switchShowFloatingBtn = dialogView.findViewById<SwitchCompat>(R.id.switchShowFloatingBtn)
+        val switchTriggerShake = dialogView.findViewById<SwitchCompat>(R.id.switchTriggerShake)
+        val switchTriggerTripleTap = dialogView.findViewById<SwitchCompat>(R.id.switchTriggerTripleTap)
 
         fun updateAccountsSummaryText() {
             val list = loadSavedAccounts()
@@ -2305,17 +2807,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         etServerUrl.setText(currentUrl)
         etServerUrl.setSelection(etServerUrl.text.length)
 
-        val currentKeepScreenOn = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
-        switchKeepScreenOn.isChecked = currentKeepScreenOn
-
-        val currentKeepBgAlive = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
-        switchKeepBgAlive.isChecked = currentKeepBgAlive
-
-        val currentOpenExternalBrowser = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
-        switchOpenExternalBrowser.isChecked = currentOpenExternalBrowser
-
-        val currentShowFloating = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
-        switchShowFloatingBtn.isChecked = currentShowFloating
+        switchKeepScreenOn.isChecked = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
+        switchKeepBgAlive.isChecked = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
+        switchBackInPageNav.isChecked = prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
+        switchOpenExternalBrowser.isChecked = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
 
         val currentShowBattery = prefs.getBoolean(KEY_SHOW_BATTERY, true)
         switchShowBattery.isChecked = currentShowBattery
@@ -2326,6 +2821,41 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         seekBatterySize.max = BATTERY_MAX_SIZE_SP - BATTERY_MIN_SIZE_SP
         seekBatterySize.progress = currentBatterySizeSp - BATTERY_MIN_SIZE_SP
         tvBatterySizeValue.text = "字号：${currentBatterySizeSp}sp"
+
+        val currentShowTime = prefs.getBoolean(KEY_SHOW_TIME, true)
+        switchShowTime.isChecked = currentShowTime
+        layoutTimeSize.visibility = if (currentShowTime) View.VISIBLE else View.GONE
+
+        val currentTimeSizeSp = prefs.getInt(KEY_TIME_SIZE_SP, TIME_DEFAULT_SIZE_SP)
+            .coerceIn(TIME_MIN_SIZE_SP, TIME_MAX_SIZE_SP)
+        seekTimeSize.max = TIME_MAX_SIZE_SP - TIME_MIN_SIZE_SP
+        seekTimeSize.progress = currentTimeSizeSp - TIME_MIN_SIZE_SP
+        tvTimeSizeValue.text = "字号：${currentTimeSizeSp}sp"
+
+        val currentTime12h = prefs.getBoolean(KEY_TIME_12H_FORMAT, false)
+        switchTime12h.isChecked = currentTime12h
+
+        ensureAtLeastOneTriggerEnabled()
+        switchShowFloatingBtn.isChecked = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
+        switchTriggerShake.isChecked = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
+        switchTriggerTripleTap.isChecked = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
+
+        // 设置面板顶部实时大时钟（带秒，跟随 12/24 小时制设置）
+        fun updateSettingsClock() {
+            tvSettingsClockTime.text = formatClockText(
+                includeSeconds = true,
+                is12Hour = switchTime12h.isChecked
+            )
+            tvSettingsClockDate.text = formatClockDate()
+        }
+        val settingsClockRunnable = object : Runnable {
+            override fun run() {
+                updateSettingsClock()
+                mainHandler.postDelayed(this, 1000L)
+            }
+        }
+        updateSettingsClock()
+        mainHandler.postDelayed(settingsClockRunnable, 1000L)
 
         // 实时切换保持屏幕常亮开关（拨动滑块立即生效并持久化保存，无需点“保存并连接”）
         switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
@@ -2343,17 +2873,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
+        // 实时切换“侧滑/返回键联动页面内返回”开关
+        switchBackInPageNav.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_BACK_IN_PAGE_NAV, isChecked).apply()
+            val msgRes = if (isChecked) R.string.back_in_page_enabled else R.string.back_in_page_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
         // 实时切换“在浏览器打开跳转网站”开关（拨动滑块立即生效并持久化保存）
         switchOpenExternalBrowser.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean(KEY_OPEN_EXTERNAL_BROWSER, isChecked).apply()
             val msgRes = if (isChecked) R.string.external_browser_enabled else R.string.external_browser_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        // 实时切换右上角半透明快捷按钮显示/隐藏（拨动滑块立即生效并持久化保存）
-        switchShowFloatingBtn.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, isChecked).apply()
-            applyFloatingButtonVisibility(isChecked)
         }
 
         // 实时切换电量百分比显示开关（拨动滑块立即生效并持久化保存）
@@ -2379,6 +2910,83 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {}
         })
+
+        // 实时切换时间浮标显示开关
+        switchShowTime.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_SHOW_TIME, isChecked).apply()
+            layoutTimeSize.visibility = if (isChecked) View.VISIBLE else View.GONE
+            applyTimeVisibility(isChecked)
+            val msgRes = if (isChecked) R.string.time_enabled else R.string.time_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        // 实时调节时间浮标字号大小
+        seekTimeSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val sizeSp = TIME_MIN_SIZE_SP + progress
+                tvTimeSizeValue.text = "字号：${sizeSp}sp"
+                if (fromUser) {
+                    prefs.edit().putInt(KEY_TIME_SIZE_SP, sizeSp).apply()
+                    applyTimeTextSize(sizeSp)
+                }
+            }
+
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        // 实时切换 12/24 小时制（同时刷新顶部大时钟与屏幕时间浮标）
+        switchTime12h.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_TIME_12H_FORMAT, isChecked).apply()
+            updateSettingsClock()
+            updateFloatingTimeText()
+        }
+
+        // 设置呼出方式（小齿轮 / 摇一摇 / 三连击）：可多选，但至少保留一项
+        var revertingTriggerSwitch = false
+        fun rejectIfNoneLeft(switchView: SwitchCompat, isChecked: Boolean): Boolean {
+            if (isChecked) return false
+            val anyOtherChecked =
+                (switchView !== switchShowFloatingBtn && switchShowFloatingBtn.isChecked) ||
+                    (switchView !== switchTriggerShake && switchTriggerShake.isChecked) ||
+                    (switchView !== switchTriggerTripleTap && switchTriggerTripleTap.isChecked)
+            if (!anyOtherChecked) {
+                revertingTriggerSwitch = true
+                switchView.isChecked = true
+                revertingTriggerSwitch = false
+                Toast.makeText(
+                    this,
+                    getString(R.string.trigger_min_one_toast),
+                    Toast.LENGTH_SHORT
+                ).show()
+                return true
+            }
+            return false
+        }
+
+        switchShowFloatingBtn.setOnCheckedChangeListener { _, isChecked ->
+            if (revertingTriggerSwitch) return@setOnCheckedChangeListener
+            if (rejectIfNoneLeft(switchShowFloatingBtn, isChecked)) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, isChecked).apply()
+            applyFloatingButtonVisibility(isChecked)
+        }
+
+        switchTriggerShake.setOnCheckedChangeListener { _, isChecked ->
+            if (revertingTriggerSwitch) return@setOnCheckedChangeListener
+            if (rejectIfNoneLeft(switchTriggerShake, isChecked)) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_TRIGGER_SHAKE, isChecked).apply()
+            updateShakeSensorRegistration()
+            val msgRes = if (isChecked) R.string.shake_enabled else R.string.shake_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        switchTriggerTripleTap.setOnCheckedChangeListener { _, isChecked ->
+            if (revertingTriggerSwitch) return@setOnCheckedChangeListener
+            if (rejectIfNoneLeft(switchTriggerTripleTap, isChecked)) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_TRIGGER_TRIPLE_TAP, isChecked).apply()
+            val msgRes = if (isChecked) R.string.triple_tap_enabled else R.string.triple_tap_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
 
         val builder = AlertDialog.Builder(this)
             .setTitle(R.string.settings_title)
@@ -2419,14 +3027,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 val chosenBatterySizeSp = BATTERY_MIN_SIZE_SP + seekBatterySize.progress
+                val chosenTimeSizeSp = TIME_MIN_SIZE_SP + seekTimeSize.progress
                 prefs.edit()
                     .putString(KEY_SERVER_URL, normalized)
                     .putBoolean(KEY_KEEP_SCREEN_ON, switchKeepScreenOn.isChecked)
                     .putBoolean(KEY_KEEP_BG_ALIVE, switchKeepBgAlive.isChecked)
+                    .putBoolean(KEY_BACK_IN_PAGE_NAV, switchBackInPageNav.isChecked)
                     .putBoolean(KEY_OPEN_EXTERNAL_BROWSER, switchOpenExternalBrowser.isChecked)
                     .putBoolean(KEY_SHOW_FLOATING_BTN, switchShowFloatingBtn.isChecked)
+                    .putBoolean(KEY_TRIGGER_SHAKE, switchTriggerShake.isChecked)
+                    .putBoolean(KEY_TRIGGER_TRIPLE_TAP, switchTriggerTripleTap.isChecked)
                     .putBoolean(KEY_SHOW_BATTERY, switchShowBattery.isChecked)
                     .putInt(KEY_BATTERY_SIZE_SP, chosenBatterySizeSp)
+                    .putBoolean(KEY_SHOW_TIME, switchShowTime.isChecked)
+                    .putInt(KEY_TIME_SIZE_SP, chosenTimeSizeSp)
+                    .putBoolean(KEY_TIME_12H_FORMAT, switchTime12h.isChecked)
                     .apply()
 
                 applyKeepScreenOn(switchKeepScreenOn.isChecked)
@@ -2435,13 +3050,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     askBatteryOptimization = switchKeepBgAlive.isChecked
                 )
                 applyFloatingButtonVisibility(switchShowFloatingBtn.isChecked)
+                updateShakeSensorRegistration()
                 applyBatteryTextSize(chosenBatterySizeSp)
                 applyBatteryVisibility(switchShowBattery.isChecked)
+                applyTimeTextSize(chosenTimeSizeSp)
+                updateFloatingTimeText()
+                applyTimeVisibility(switchShowTime.isChecked)
                 dialog.dismiss()
                 loadTavernUrl(normalized)
             }
         }
         dialog.setOnDismissListener {
+            mainHandler.removeCallbacks(settingsClockRunnable)
             hideSystemBars()
         }
 
@@ -2450,9 +3070,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 摇一摇手机触发设置弹窗
+     * 摇一摇手机触发设置弹窗（仅在开启“摇一摇手机呼出设置”开关时生效）
      */
     override fun onSensorChanged(event: SensorEvent?) {
+        if (!prefs.getBoolean(KEY_TRIGGER_SHAKE, true)) return
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
         val x = event.values[0]
         val y = event.values[1]
@@ -2478,24 +3099,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onResume() {
         super.onResume()
+        isActivityResumed = true
         hideSystemBars()
-        accelerometer?.let {
-            sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
-        }
+        updateShakeSensorRegistration()
         if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) {
             registerBatteryReceiver()
+        }
+        if (prefs.getBoolean(KEY_SHOW_TIME, true)) {
+            updateFloatingTimeText()
+            registerTimeReceiver()
         }
     }
 
     override fun onPause() {
+        isActivityResumed = false
         unregisterBatteryReceiver()
+        unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
         CookieManager.getInstance().flush()
         super.onPause()
     }
 
     override fun onDestroy() {
+        mainHandler.removeCallbacksAndMessages(null)
         unregisterBatteryReceiver()
+        unregisterTimeReceiver()
         KeepAliveService.stop(this)
         settingsDialog?.dismiss()
 

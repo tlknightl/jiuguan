@@ -55,6 +55,23 @@
         android:textSize="10sp"
         android:visibility="gone" />
 
+    <!-- 极简纯数字时间浮标（无图案，支持12/24小时制切换、调节字号大小及自由拖动） -->
+    <TextView
+        android:id="@+id/tvTimeIndicator"
+        android:layout_width="wrap_content"
+        android:layout_height="wrap_content"
+        android:layout_gravity="top|start"
+        android:includeFontPadding="false"
+        android:padding="4dp"
+        android:shadowColor="#CC000000"
+        android:shadowDx="0"
+        android:shadowDy="1"
+        android:shadowRadius="2"
+        android:text="00:00"
+        android:textColor="#B8FFFFFF"
+        android:textSize="10sp"
+        android:visibility="gone" />
+
     <!-- 站外网页浮层：单独的第二层 WebView，避免跳转把酒馆主页面顶掉导致返回时刷新 -->
     <FrameLayout
         android:id="@+id/overlayContainer"
