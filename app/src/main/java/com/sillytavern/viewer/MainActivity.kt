@@ -9,6 +9,8 @@ import android.content.Context
 import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
+import android.content.pm.PackageManager
+import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -69,6 +71,7 @@ import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.content.ContextCompat
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -77,10 +80,13 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.net.HttpURLConnection
+import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -123,6 +129,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_DEFAULT_ACCOUNT_USER = "default_account_user"
         private const val KEY_AUTO_FILL_ON_LOAD = "auto_fill_on_load"
         private const val KEY_AUTO_LOGIN_HTTP_AUTH = "auto_login_http_auth"
+
+        // 内置 GitHub 官方仓库与版本更新检测（不走第三方镜像）
+        private const val GITHUB_REPO_URL = "https://github.com/tlknightl/jiuguan"
+        private const val GITHUB_RELEASES_LATEST_URL = "https://github.com/tlknightl/jiuguan/releases/latest"
+        private const val GITHUB_API_LATEST_RELEASE = "https://api.github.com/repos/tlknightl/jiuguan/releases/latest"
+        private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
+        private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
 
         private const val DEFAULT_URL_TEMPLATE = "http://192.168.1.100:8000"
         private const val EXIT_CONFIRM_INTERVAL_MS = 2000L
@@ -192,6 +205,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var accelerometer: Sensor? = null
     private var lastShakeTime: Long = 0L
     private var settingsDialog: AlertDialog? = null
+
+    // 版本更新检测与安装状态
+    @Volatile
+    private var isCheckingUpdate = false
+    private var pendingInstallApkFile: File? = null
+    private var updateProgressDialog: AlertDialog? = null
+
+    /**
+     * GitHub Latest Release 元数据模型
+     */
+    data class GitHubReleaseInfo(
+        val tagName: String,
+        val releaseName: String,
+        val body: String,
+        val htmlUrl: String,
+        val apkDownloadUrl: String?,
+        val apkFileName: String?,
+        val apkSizeBytes: Long
+    )
 
     // 最近一次触发 <a download="xxx"> 的文件名缓存（辅助 blob: URL 还原真实文件名）
     @Volatile
@@ -315,29 +347,54 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         } else {
             loadTavernUrl(savedUrl)
         }
+
+        // 8. 启动后延迟静默检查 GitHub 官方仓库新版本（若开启自动检查更新）
+        if (prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)) {
+            mainHandler.postDelayed({
+                if (!isFinishing && !isDestroyed) {
+                    checkForUpdates(isManual = false)
+                }
+            }, 2500L)
+        }
     }
 
     /**
      * 沉浸式全屏 + 软键盘自动顶起页面（adjustResize 兼容实现）
-     * 同时抑制侧滑返回 / 三键导航等非顶部下拉操作引起的系统顶部状态栏弹出联动。
+     * 核心修复：仅隐藏顶部状态栏（statusBars），不将底部导航栏放进沉浸隐藏模式，
+     * 从而彻底切断 Android 底层 SystemUI“侧滑返回/点击三键 -> 顺带把顶部时间电量栏一起弹出来”的硬绑定联动！
+     * - 全面屏手势模式：tappableElement.bottom == 0，页面依然 100% 铺满屏幕到底部；
+     * - 传统三键模式：自动给底部/侧边避让三键高度，三键可直接点击且不遮挡酒馆输入框。
      */
     private fun setupImmersiveFullscreenAndKeyboardResize() {
+        window.statusBarColor = Color.TRANSPARENT
+        window.navigationBarColor = Color.TRANSPARENT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            window.isNavigationBarContrastEnforced = false
+            window.isStatusBarContrastEnforced = false
+        }
+
         hideSystemBars()
 
         ViewCompat.setOnApplyWindowInsetsListener(rootContainer) { view, windowInsets ->
             val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
             val isImeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime())
+            val tappableInsets = windowInsets.getInsets(WindowInsetsCompat.Type.tappableElement())
 
-            // 当软键盘弹出时，给根容器底部设置与键盘高度一致的 padding，使 WebView 视口高度自动收缩（触发 CSS vh / flex 重新布局）
-            val bottomPadding = if (isImeVisible) imeInsets.bottom else 0
-            if (view.paddingBottom != bottomPadding) {
-                view.setPadding(0, 0, 0, bottomPadding)
+            // 软键盘弹出时以键盘高度为准，否则仅避让三键导航栏（全面屏手势下 tappableInsets 为 0）
+            val bottomPadding = maxOf(if (isImeVisible) imeInsets.bottom else 0, tappableInsets.bottom)
+            val leftPadding = tappableInsets.left
+            val rightPadding = tappableInsets.right
+
+            if (view.paddingLeft != leftPadding ||
+                view.paddingRight != rightPadding ||
+                view.paddingBottom != bottomPadding
+            ) {
+                view.setPadding(leftPadding, 0, rightPadding, bottomPadding)
             }
 
-            // 若顶部状态栏/底部导航栏在非顶部下拉场景下意外弹出（例如侧滑返回或点击三键导航），立即压回隐藏
+            // 仅当顶部状态栏在非顶部下拉场景下意外弹出时重新压回隐藏
             val statusVisible = windowInsets.isVisible(WindowInsetsCompat.Type.statusBars())
-            val navVisible = windowInsets.isVisible(WindowInsetsCompat.Type.navigationBars())
-            if ((statusVisible || navVisible) && hasWindowFocus()) {
+            if (statusVisible && hasWindowFocus()) {
                 val sinceTopTouch = SystemClock.elapsedRealtime() - lastTopEdgeTouchTime
                 if (sinceTopTouch > 1000L) {
                     mainHandler.removeCallbacks(rehideSystemBarsRunnable)
@@ -352,19 +409,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val controller = WindowCompat.getInsetsController(window, window.decorView)
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-        controller.hide(WindowInsetsCompat.Type.systemBars())
+        // 关键：只隐藏 statusBars（顶部状态栏），不要 hide(navigationBars())！
+        // 这样侧滑返回和三键导航操作完全不会再唤醒顶部系统状态栏。
+        controller.hide(WindowInsetsCompat.Type.statusBars())
     }
 
     /**
-     * 触发侧滑返回或三键返回后，立即并分阶段重新压回顶部状态栏与底部导航栏，
-     * 最大程度切断“侧滑/三键返回 -> 顺带弹起顶部时间电量栏”的联动。
+     * 触发侧滑返回或三键返回后，兜底重新确保顶部状态栏处于隐藏状态。
      */
     private fun suppressSystemBarsAfterBack() {
         mainHandler.removeCallbacks(rehideSystemBarsRunnable)
         hideSystemBars()
-        mainHandler.postDelayed(rehideSystemBarsRunnable, 60L)
-        mainHandler.postDelayed(rehideSystemBarsRunnable, 180L)
-        mainHandler.postDelayed(rehideSystemBarsRunnable, 380L)
+        mainHandler.postDelayed(rehideSystemBarsRunnable, 120L)
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -2782,6 +2838,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val switchShowFloatingBtn = dialogView.findViewById<SwitchCompat>(R.id.switchShowFloatingBtn)
         val switchTriggerShake = dialogView.findViewById<SwitchCompat>(R.id.switchTriggerShake)
         val switchTriggerTripleTap = dialogView.findViewById<SwitchCompat>(R.id.switchTriggerTripleTap)
+        val tvCurrentVersion = dialogView.findViewById<TextView>(R.id.tvCurrentVersion)
+        val switchAutoCheckUpdate = dialogView.findViewById<SwitchCompat>(R.id.switchAutoCheckUpdate)
+        val btnCheckUpdate = dialogView.findViewById<Button>(R.id.btnCheckUpdate)
+        val btnOpenRepo = dialogView.findViewById<Button>(R.id.btnOpenRepo)
+
+        tvCurrentVersion.text = "当前版本：v${getCurrentAppVersionName()}"
+        switchAutoCheckUpdate.isChecked = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
+        switchAutoCheckUpdate.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, isChecked).apply()
+            val msgRes = if (isChecked) R.string.update_auto_enabled else R.string.update_auto_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+        btnCheckUpdate.setOnClickListener {
+            checkForUpdates(isManual = true)
+        }
+        btnOpenRepo.setOnClickListener {
+            settingsDialog?.dismiss()
+            openExternalOrOverlayUrl(GITHUB_REPO_URL)
+        }
 
         fun updateAccountsSummaryText() {
             val list = loadSavedAccounts()
@@ -3042,6 +3117,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     .putBoolean(KEY_SHOW_TIME, switchShowTime.isChecked)
                     .putInt(KEY_TIME_SIZE_SP, chosenTimeSizeSp)
                     .putBoolean(KEY_TIME_12H_FORMAT, switchTime12h.isChecked)
+                    .putBoolean(KEY_AUTO_CHECK_UPDATE, switchAutoCheckUpdate.isChecked)
                     .apply()
 
                 applyKeepScreenOn(switchKeepScreenOn.isChecked)
@@ -3067,6 +3143,499 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         settingsDialog = dialog
         dialog.show()
+    }
+
+    /**
+     * 获取当前安装的应用版本号（versionName）
+     */
+    private fun getCurrentAppVersionName(): String {
+        return try {
+            val info = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                packageManager.getPackageInfo(packageName, PackageManager.PackageInfoFlags.of(0))
+            } else {
+                @Suppress("DEPRECATION")
+                packageManager.getPackageInfo(packageName, 0)
+            }
+            info.versionName?.trim()?.ifEmpty { "1.3.0" } ?: "1.3.0"
+        } catch (_: Exception) {
+            "1.3.0"
+        }
+    }
+
+    /**
+     * 按当前用户设置打开 GitHub 仓库或发行版页面（优先遵循“在浏览器打开跳转网站”开关）
+     */
+    private fun openExternalOrOverlayUrl(url: String) {
+        val uri = Uri.parse(url)
+        if (prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)) {
+            openInSystemBrowser(uri)
+        } else {
+            showOverlayPage(url)
+        }
+    }
+
+    /**
+     * 语义化版本号比对（如 1.3.0 vs 1.3.1 vs 1.10.0），远端版本严格大于本地版本返回 true
+     */
+    private fun isRemoteVersionNewer(localVer: String, remoteVer: String): Boolean {
+        val localParts = parseVersionParts(localVer)
+        val remoteParts = parseVersionParts(remoteVer)
+        val maxLen = maxOf(localParts.size, remoteParts.size)
+        for (i in 0 until maxLen) {
+            val l = localParts.getOrElse(i) { 0 }
+            val r = remoteParts.getOrElse(i) { 0 }
+            if (r > l) return true
+            if (r < l) return false
+        }
+        return false
+    }
+
+    private fun parseVersionParts(rawVersion: String): List<Int> {
+        val cleaned = rawVersion.trim()
+            .removePrefix("v")
+            .removePrefix("V")
+            .substringBefore("-")
+            .substringBefore("+")
+        if (cleaned.isEmpty()) return listOf(0)
+        return cleaned.split(".").map { seg ->
+            val digits = seg.takeWhile { it.isDigit() }
+            digits.toIntOrNull() ?: 0
+        }
+    }
+
+    private fun formatFileSize(bytes: Long): String {
+        if (bytes <= 0L) return ""
+        val mb = bytes / (1024.0 * 1024.0)
+        return if (mb >= 1.0) {
+            String.format(Locale.US, "%.2f MB", mb)
+        } else {
+            val kb = bytes / 1024.0
+            String.format(Locale.US, "%.0f KB", kb)
+        }
+    }
+
+    /**
+     * 直连 GitHub 官方 API 检查最新版本（不经过任何第三方镜像，避免包污染风险）
+     */
+    private fun checkForUpdates(isManual: Boolean) {
+        if (isCheckingUpdate) {
+            if (isManual) {
+                Toast.makeText(this, getString(R.string.update_checking_toast), Toast.LENGTH_SHORT).show()
+            }
+            return
+        }
+        isCheckingUpdate = true
+        if (isManual) {
+            Toast.makeText(this, getString(R.string.update_checking_toast), Toast.LENGTH_SHORT).show()
+        }
+
+        Thread {
+            try {
+                val release = fetchLatestGitHubRelease()
+                val currentVer = getCurrentAppVersionName()
+                val isNewer = isRemoteVersionNewer(currentVer, release.tagName)
+                val ignoredVer = prefs.getString(KEY_IGNORED_UPDATE_VERSION, "").orEmpty()
+
+                runOnUiThread {
+                    isCheckingUpdate = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+
+                    if (isNewer) {
+                        if (!isManual && ignoredVer.equals(release.tagName, ignoreCase = true)) {
+                            return@runOnUiThread
+                        }
+                        showUpdateAvailableDialog(currentVer, release)
+                    } else if (isManual) {
+                        Toast.makeText(
+                            this,
+                            "${getString(R.string.update_already_latest)} (v$currentVer)",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                    }
+                }
+            } catch (e: Exception) {
+                runOnUiThread {
+                    isCheckingUpdate = false
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    if (isManual) {
+                        AlertDialog.Builder(this)
+                            .setTitle("检查更新失败 (GitHub)")
+                            .setMessage(
+                                "无法连接到 GitHub 官方接口检查新版本（可能是当前网络环境访问 GitHub 受限）。\n\n" +
+                                    "错误信息：${e.localizedMessage ?: "网络连接超时"}"
+                            )
+                            .setPositiveButton("手动打开仓库 (GitHub)") { _, _ ->
+                                settingsDialog?.dismiss()
+                                openExternalOrOverlayUrl(GITHUB_RELEASES_LATEST_URL)
+                            }
+                            .setNegativeButton("关闭", null)
+                            .show()
+                    }
+                }
+            }
+        }.start()
+    }
+
+    private fun fetchLatestGitHubRelease(): GitHubReleaseInfo {
+        val conn = (URL(GITHUB_API_LATEST_RELEASE).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 12000
+            readTimeout = 12000
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "SillyTavernViewer-Android/${getCurrentAppVersionName()}")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("GitHub API HTTP $code")
+            }
+            val bodyText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val json = JSONObject(bodyText)
+            val tagName = json.optString("tag_name").trim()
+            if (tagName.isEmpty()) {
+                throw IllegalStateException("未读取到有效发布版本号")
+            }
+            val releaseName = json.optString("name").trim().ifEmpty { tagName }
+            val releaseBody = json.optString("body").trim()
+            val htmlUrl = json.optString("html_url").trim().ifEmpty { GITHUB_RELEASES_LATEST_URL }
+
+            var apkUrl: String? = null
+            var apkName: String? = null
+            var apkSize = 0L
+            val assets = json.optJSONArray("assets")
+            if (assets != null) {
+                for (i in 0 until assets.length()) {
+                    val asset = assets.optJSONObject(i) ?: continue
+                    val name = asset.optString("name").trim()
+                    val downloadUrl = asset.optString("browser_download_url").trim()
+                    if (name.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotEmpty()) {
+                        apkUrl = downloadUrl
+                        apkName = name
+                        apkSize = asset.optLong("size", 0L)
+                        break
+                    }
+                }
+            }
+
+            return GitHubReleaseInfo(
+                tagName = tagName,
+                releaseName = releaseName,
+                body = releaseBody,
+                htmlUrl = htmlUrl,
+                apkDownloadUrl = apkUrl,
+                apkFileName = apkName,
+                apkSizeBytes = apkSize
+            )
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * 弹出新版本更新对话框，由用户自主选择：应用内直连 GitHub 下载安装 / 打开 GitHub 发布页 / 忽略或稍后再说
+     */
+    private fun showUpdateAvailableDialog(currentVer: String, release: GitHubReleaseInfo) {
+        val displayRemote = if (release.tagName.startsWith("v", ignoreCase = true)) {
+            release.tagName
+        } else {
+            "v${release.tagName}"
+        }
+        val sizeSuffix = if (release.apkSizeBytes > 0L) {
+            "（${formatFileSize(release.apkSizeBytes)}）"
+        } else {
+            ""
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(14), dp(22), dp(4))
+        }
+
+        val tvVersion = TextView(this).apply {
+            text = "当前版本：v$currentVer\n最新版本：$displayRemote$sizeSuffix"
+            textSize = 14f
+        }
+        container.addView(tvVersion)
+
+        val notesText = release.body.ifBlank { "作者未填写本次更新日志，可前往 GitHub 查看详情。" }
+        val tvNotes = TextView(this).apply {
+            text = "\n更新内容：\n$notesText"
+            textSize = 13f
+            alpha = 0.85f
+        }
+        container.addView(tvNotes)
+
+        val cbIgnore = CheckBox(this).apply {
+            text = "忽略此版本 ($displayRemote) 的启动更新提示"
+            textSize = 12.5f
+            setPadding(0, dp(10), 0, 0)
+        }
+        container.addView(cbIgnore)
+
+        val scrollWrapper = android.widget.ScrollView(this).apply {
+            addView(container)
+        }
+
+        val builder = AlertDialog.Builder(this)
+            .setTitle("发现新版本 (GitHub)")
+            .setView(scrollWrapper)
+
+        if (!release.apkDownloadUrl.isNullOrBlank()) {
+            builder.setPositiveButton("立即下载更新 (GitHub)") { _, _ ->
+                settingsDialog?.dismiss()
+                downloadAndInstallApk(
+                    apkUrl = release.apkDownloadUrl,
+                    fileName = release.apkFileName ?: "SillyTavernViewer-${release.tagName}.apk",
+                    expectedSizeBytes = release.apkSizeBytes
+                )
+            }
+            builder.setNeutralButton("前往发布页 (GitHub)") { _, _ ->
+                settingsDialog?.dismiss()
+                openExternalOrOverlayUrl(release.htmlUrl)
+            }
+        } else {
+            builder.setPositiveButton("前往发布页 (GitHub)") { _, _ ->
+                settingsDialog?.dismiss()
+                openExternalOrOverlayUrl(release.htmlUrl)
+            }
+        }
+
+        builder.setNegativeButton("稍后再说") { _, _ ->
+            if (cbIgnore.isChecked) {
+                prefs.edit().putString(KEY_IGNORED_UPDATE_VERSION, release.tagName).apply()
+            }
+        }
+
+        builder.show()
+    }
+
+    /**
+     * 应用内直连 GitHub 下载 APK 并拉起系统安装界面（固定签名可直接覆盖升级）
+     */
+    private fun downloadAndInstallApk(
+        apkUrl: String,
+        fileName: String,
+        expectedSizeBytes: Long
+    ) {
+        updateProgressDialog?.dismiss()
+        val cancelled = AtomicBoolean(false)
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(22), dp(16), dp(22), dp(8))
+        }
+        val tvStatus = TextView(this).apply {
+            text = "正在连接 GitHub 下载安装包…"
+            textSize = 13.5f
+        }
+        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            isIndeterminate = true
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                topMargin = dp(12)
+            }
+        }
+        container.addView(tvStatus)
+        container.addView(pb)
+
+        val progressDialog = AlertDialog.Builder(this)
+            .setTitle("下载更新 (GitHub)")
+            .setView(container)
+            .setCancelable(false)
+            .setNegativeButton("取消下载") { _, _ ->
+                cancelled.set(true)
+            }
+            .create()
+        updateProgressDialog = progressDialog
+        progressDialog.show()
+
+        Thread {
+            val updatesDir = File(cacheDir, "updates").apply {
+                if (!exists()) mkdirs()
+            }
+            val safeName = sanitizeFileName(fileName, "application/vnd.android.package-archive")
+            val targetFile = File(updatesDir, safeName)
+            val tempFile = File(updatesDir, "$safeName.part")
+
+            var conn: HttpURLConnection? = null
+            try {
+                // 清理旧的缓存安装包
+                updatesDir.listFiles()?.forEach { old ->
+                    if (old.isFile) old.delete()
+                }
+
+                // 显式跟随 GitHub 302 跳转（github.com -> objects.githubusercontent.com）
+                var currentUrl = apkUrl
+                var redirects = 0
+                while (true) {
+                    val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        requestMethod = "GET"
+                        connectTimeout = 15000
+                        readTimeout = 30000
+                        instanceFollowRedirects = false
+                        setRequestProperty("User-Agent", "SillyTavernViewer-Android/${getCurrentAppVersionName()}")
+                    }
+                    val code = c.responseCode
+                    if (code in listOf(301, 302, 303, 307, 308) && redirects < 6) {
+                        val loc = c.getHeaderField("Location")
+                        c.disconnect()
+                        if (loc.isNullOrBlank()) {
+                            throw IllegalStateException("重定向地址为空")
+                        }
+                        currentUrl = URL(URL(currentUrl), loc).toString()
+                        redirects++
+                        continue
+                    }
+                    conn = c
+                    break
+                }
+
+                val activeConn = conn ?: throw IllegalStateException("无法建立下载连接")
+                val statusCode = activeConn.responseCode
+                if (statusCode !in 200..299) {
+                    throw IllegalStateException("下载失败 HTTP $statusCode")
+                }
+
+                val totalBytes = activeConn.contentLengthLong.takeIf { it > 0L } ?: expectedSizeBytes
+                var downloadedBytes = 0L
+                var lastUiUpdateMs = 0L
+
+                activeConn.inputStream.use { input ->
+                    FileOutputStream(tempFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        while (true) {
+                            if (cancelled.get()) {
+                                throw InterruptedException("用户已取消下载")
+                            }
+                            val read = input.read(buffer)
+                            if (read == -1) break
+                            output.write(buffer, 0, read)
+                            downloadedBytes += read
+
+                            val now = SystemClock.elapsedRealtime()
+                            if (now - lastUiUpdateMs >= 120L) {
+                                lastUiUpdateMs = now
+                                val downloadedCopy = downloadedBytes
+                                runOnUiThread {
+                                    if (!progressDialog.isShowing) return@runOnUiThread
+                                    if (totalBytes > 0L) {
+                                        val percent = ((downloadedCopy * 100L) / totalBytes)
+                                            .toInt()
+                                            .coerceIn(0, 100)
+                                        pb.isIndeterminate = false
+                                        pb.progress = percent
+                                        tvStatus.text =
+                                            "正在从 GitHub 下载… $percent% (${formatFileSize(downloadedCopy)} / ${formatFileSize(totalBytes)})"
+                                    } else {
+                                        pb.isIndeterminate = true
+                                        tvStatus.text = "正在从 GitHub 下载… ${formatFileSize(downloadedCopy)}"
+                                    }
+                                }
+                            }
+                        }
+                        output.flush()
+                    }
+                }
+
+                if (cancelled.get()) {
+                    tempFile.delete()
+                    return@Thread
+                }
+
+                if (targetFile.exists()) targetFile.delete()
+                if (!tempFile.renameTo(targetFile)) {
+                    tempFile.copyTo(targetFile, overwrite = true)
+                    tempFile.delete()
+                }
+
+                runOnUiThread {
+                    progressDialog.dismiss()
+                    if (!isFinishing && !isDestroyed) {
+                        installDownloadedApk(targetFile)
+                    }
+                }
+            } catch (e: Exception) {
+                tempFile.delete()
+                runOnUiThread {
+                    progressDialog.dismiss()
+                    if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
+                    AlertDialog.Builder(this)
+                        .setTitle("下载更新失败 (GitHub)")
+                        .setMessage(
+                            "从 GitHub 下载安装包时中断或超时。\n\n" +
+                                "错误信息：${e.localizedMessage ?: "网络异常"}"
+                        )
+                        .setPositiveButton("去发布页手动下载 (GitHub)") { _, _ ->
+                            openExternalOrOverlayUrl(GITHUB_RELEASES_LATEST_URL)
+                        }
+                        .setNegativeButton("关闭", null)
+                        .show()
+                }
+            } finally {
+                try {
+                    conn?.disconnect()
+                } catch (_: Exception) {
+                }
+            }
+        }.start()
+    }
+
+    /**
+     * 拉起安卓系统安装界面安装已下载的 APK（Android 8+ 若尚未开启安装未知应用权限则自动引导授权并在返回后继续安装）
+     */
+    private fun installDownloadedApk(apkFile: File) {
+        if (!apkFile.exists() || apkFile.length() <= 0L) {
+            Toast.makeText(this, "安装包文件无效，请重试", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            pendingInstallApkFile = apkFile
+            AlertDialog.Builder(this)
+                .setTitle("需要允许安装更新")
+                .setMessage("系统要求先开启「允许安装未知应用」权限，授权后返回本软件将自动继续安装新版本。")
+                .setPositiveButton("前往开启") { _, _ ->
+                    try {
+                        val intent = Intent(
+                            Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
+                            Uri.parse("package:$packageName")
+                        )
+                        startActivity(intent)
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "请前往系统设置允许本应用安装未知来源应用", Toast.LENGTH_LONG).show()
+                    }
+                }
+                .setNegativeButton("取消") { _, _ ->
+                    pendingInstallApkFile = null
+                }
+                .show()
+            return
+        }
+
+        pendingInstallApkFile = null
+        try {
+            val contentUri = FileProvider.getUriForFile(
+                this,
+                "$packageName.fileprovider",
+                apkFile
+            )
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(contentUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            }
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            Toast.makeText(
+                this,
+                "无法拉起系统安装器: ${e.localizedMessage}",
+                Toast.LENGTH_LONG
+            ).show()
+        }
     }
 
     /**
@@ -3109,6 +3678,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             updateFloatingTimeText()
             registerTimeReceiver()
         }
+        // 若用户刚从系统“允许安装未知应用”设置页授权返回，自动继续拉起 APK 安装
+        val pendingApk = pendingInstallApkFile
+        if (pendingApk != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.canRequestPackageInstalls()
+        ) {
+            installDownloadedApk(pendingApk)
+        }
     }
 
     override fun onPause() {
@@ -3126,6 +3702,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         unregisterTimeReceiver()
         KeepAliveService.stop(this)
         settingsDialog?.dismiss()
+        updateProgressDialog?.dismiss()
 
         (overlayWebView.parent as? ViewGroup)?.removeView(overlayWebView)
         overlayWebView.stopLoading()

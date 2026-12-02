@@ -40,4 +40,12 @@
     <string name="bg_alive_disabled">已关闭强制后台保活</string>
     <string name="external_browser_enabled">已开启在浏览器打开跳转网站</string>
     <string name="external_browser_disabled">已关闭在浏览器打开跳转网站（将在软件内打开，可按返回键退回）</string>
+    <string name="update_section_title">版本与更新</string>
+    <string name="auto_check_update">启动时自动检查更新 (GitHub)</string>
+    <string name="btn_check_update">检查更新 (GitHub)</string>
+    <string name="btn_open_repo">项目仓库 (GitHub)</string>
+    <string name="update_checking_toast">正在检查更新 (GitHub)…</string>
+    <string name="update_already_latest">当前已是最新版本</string>
+    <string name="update_auto_enabled">已开启启动时自动检查更新 (GitHub)</string>
+    <string name="update_auto_disabled">已关闭启动时自动检查更新</string>
 </resources>
