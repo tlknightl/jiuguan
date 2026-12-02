@@ -339,10 +339,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
         setupBackPressInterceptor()
 
-        // 7. 检查本地持久化保存的酒馆地址：首次打开弹出输入框，已保存则直接加载
-        //    若历史地址是 127.0.0.1 / localhost 这类回环地址（手机上永远连不通电脑），则重新弹出设置框引导修改
+        // 7. 检查本地持久化保存的酒馆地址：首次打开弹出输入框，已保存则直接加载（支持本机 127.0.0.1/localhost、局域网 IP 及云酒馆地址）
         val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
-        if (savedUrl.isEmpty() || isLoopbackHost(normalizeServerUrl(savedUrl))) {
+        if (savedUrl.isEmpty()) {
             showSettingsDialog(isFirstLaunch = true)
         } else {
             loadTavernUrl(savedUrl)
@@ -2692,20 +2691,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density + 0.5f).toInt()
 
-    /**
-     * 判断地址是否为「手机自己」的回环地址（127.0.0.1 / localhost / 0.0.0.0）。
-     * 手机里的 127.0.0.1 指向手机本身，所以永远无法访问电脑上的酒馆，必须改成电脑的局域网 IP。
-     */
-    private fun isLoopbackHost(url: String): Boolean {
-        if (url.isBlank()) return false
-        val host = try {
-            Uri.parse(url).host?.lowercase(Locale.ROOT).orEmpty()
-        } catch (e: Exception) {
-            ""
-        }
-        return host == "127.0.0.1" || host == "localhost" || host == "::1" || host == "0.0.0.0"
-    }
-
     private fun loadTavernUrl(rawUrl: String) {
         val finalUrl = normalizeServerUrl(rawUrl)
         if (finalUrl.isEmpty()) {
@@ -3087,16 +3072,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         this,
                         getString(R.string.url_empty_toast),
                         Toast.LENGTH_SHORT
-                    ).show()
-                    return@setOnClickListener
-                }
-
-                // 127.0.0.1 / localhost 在手机里指向手机自己，连不到电脑上的酒馆，直接拦截并给出正确写法
-                if (isLoopbackHost(normalized)) {
-                    Toast.makeText(
-                        this,
-                        "127.0.0.1 和 localhost 指的是手机自己，连不到电脑上的酒馆。\n请填写电脑的局域网 IP，例如 http://192.168.1.100:8000",
-                        Toast.LENGTH_LONG
                     ).show()
                     return@setOnClickListener
                 }
