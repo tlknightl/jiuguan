@@ -50,7 +50,7 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="SillyTavern 局域网地址 (IP:端口)"
+            android:text="SillyTavern 地址 (本机 / 局域网 / 云酒馆)"
             android:textSize="13sp"
             android:textStyle="bold" />
 
@@ -72,7 +72,7 @@
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
             android:alpha="0.75"
-            android:text="⚠ 不要填 127.0.0.1 或 localhost（那是手机自己）。\n家里电脑跑酒馆：填电脑局域网 IP，例如 http://192.168.1.100:8000\n云酒馆 / 公网酒馆：填服务商给的完整地址，例如 https://xxx.com（带子路径要一起写上）\n不填 http:// 会自动补全。"
+            android:text="手机本机酒馆 (如 Termux)：填 http://127.0.0.1:8000 或 localhost:8000\n家里电脑酒馆：填电脑局域网 IP，例如 http://192.168.1.100:8000\n云酒馆 / 公网酒馆：填完整地址，例如 https://xxx.com（带子路径要一起写上）\n不填 http:// 会自动补全。"
             android:textSize="11sp" />
 
         <!-- 多账户密码管理与免解锁自动填入区 -->
