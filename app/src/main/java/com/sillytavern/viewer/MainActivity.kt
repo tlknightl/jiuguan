@@ -133,9 +133,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 内置 GitHub 官方仓库与版本更新检测（不走第三方镜像）
         private const val GITHUB_REPO_URL = "https://github.com/tlknightl/jiuguan"
         private const val GITHUB_RELEASES_LATEST_URL = "https://github.com/tlknightl/jiuguan/releases/latest"
-        // GitHub 的 /releases/latest 会【忽略 prerelease（预发行）版本】，
-        // 因此改用 releases 列表接口，取所有非草稿发行版中版本号最高的一个（beta 也能正常识别更新）
-        private const val GITHUB_API_RELEASES_LIST = "https://api.github.com/repos/tlknightl/jiuguan/releases?per_page=30"
+        private const val GITHUB_API_LATEST_RELEASE = "https://api.github.com/repos/tlknightl/jiuguan/releases/latest"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
 
@@ -3180,19 +3178,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    /**
-     * 比较两个版本分段：a > b 返回 1，a < b 返回 -1，相等返回 0
-     */
-    private fun compareVersionParts(a: List<Int>, b: List<Int>): Int {
-        val maxLen = maxOf(a.size, b.size)
-        for (i in 0 until maxLen) {
-            val x = a.getOrElse(i) { 0 }
-            val y = b.getOrElse(i) { 0 }
-            if (x != y) return if (x > y) 1 else -1
-        }
-        return 0
-    }
-
     private fun formatFileSize(bytes: Long): String {
         if (bytes <= 0L) return ""
         val mb = bytes / (1024.0 * 1024.0)
@@ -3267,7 +3252,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun fetchLatestGitHubRelease(): GitHubReleaseInfo {
-        val conn = (URL(GITHUB_API_RELEASES_LIST).openConnection() as HttpURLConnection).apply {
+        val conn = (URL(GITHUB_API_LATEST_RELEASE).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 12000
             readTimeout = 12000
@@ -3281,27 +3266,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 throw IllegalStateException("GitHub API HTTP $code")
             }
             val bodyText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val releases = JSONArray(bodyText)
-            if (releases.length() == 0) {
-                throw IllegalStateException("仓库中还没有发布任何版本")
-            }
-
-            // 遍历所有非草稿发行版（包含 beta 等 prerelease），选出版本号最高的一个
-            var bestRelease: JSONObject? = null
-            var bestParts: List<Int> = listOf(0)
-            for (i in 0 until releases.length()) {
-                val rel = releases.optJSONObject(i) ?: continue
-                if (rel.optBoolean("draft", false)) continue
-                val tag = rel.optString("tag_name").trim()
-                if (tag.isEmpty()) continue
-                val parts = parseVersionParts(tag)
-                if (bestRelease == null || compareVersionParts(parts, bestParts) > 0) {
-                    bestRelease = rel
-                    bestParts = parts
-                }
-            }
-            val json = bestRelease ?: throw IllegalStateException("未找到有效发布版本")
-
+            val json = JSONObject(bodyText)
             val tagName = json.optString("tag_name").trim()
             if (tagName.isEmpty()) {
                 throw IllegalStateException("未读取到有效发布版本号")
