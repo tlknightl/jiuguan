@@ -1,8 +1,12 @@
 package com.sillytavern.viewer
 
+import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.DownloadManager
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
@@ -70,6 +74,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.widget.SwitchCompat
+import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
@@ -97,8 +102,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_SERVER_URL = "server_url"
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_KEEP_BG_ALIVE = "keep_bg_alive"
+        private const val KEY_BG_REPLY_NOTIFY = "bg_reply_notify"
+        private const val KEY_ASKED_NOTIF_PERM = "asked_notif_perm"
         private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
+
+        // 切后台 AI 回复完成提醒通知通道与 ID
+        private const val REPLY_NOTIFY_CHANNEL_ID = "st_ai_reply_notify"
+        private const val REPLY_NOTIFICATION_ID = 1002
 
         // 设置面板呼出方式（三者可多选，但至少保留一项）
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
@@ -133,7 +144,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 内置 GitHub 官方仓库与版本更新检测（不走第三方镜像）
         private const val GITHUB_REPO_URL = "https://github.com/tlknightl/jiuguan"
         private const val GITHUB_RELEASES_LATEST_URL = "https://github.com/tlknightl/jiuguan/releases/latest"
+        // latest 接口不受列表缓存影响，但会忽略 prerelease（预发行）版本
         private const val GITHUB_API_LATEST_RELEASE = "https://api.github.com/repos/tlknightl/jiuguan/releases/latest"
+        // 列表接口能拿到 beta 等预发行版本，但 GitHub 侧存在几分钟列表缓存延迟；两路合并取最高版本最稳妥
+        private const val GITHUB_API_RELEASES_LIST = "https://api.github.com/repos/tlknightl/jiuguan/releases?per_page=30"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
 
@@ -211,6 +225,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isCheckingUpdate = false
     private var pendingInstallApkFile: File? = null
     private var updateProgressDialog: AlertDialog? = null
+
+    // 后台 AI 回复提醒防抖时间戳
+    private var lastReplyNotificationTime = 0L
+
+    private val notificationPermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        if (!granted && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+            Toast.makeText(
+                this,
+                "未授予通知权限，切后台时将无法弹出回复提醒（可在系统应用设置中开启）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
 
     /**
      * GitHub Latest Release 元数据模型
@@ -311,6 +340,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 2.5 应用“强制后台运行”防切屏/息屏被系统杀后台设置（默认开启）
         val keepBgAlive = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
         applyKeepBackgroundAlive(keepBgAlive, askBatteryOptimization = false)
+
+        // 2.6 初始化“后台生成完成提醒”通知通道，并在首次需要时申请 Android 13+ 通知权限
+        ensureReplyNotificationChannel()
+        if (prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true) && !prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)) {
+            prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
+            requestNotificationPermissionIfNeeded()
+        }
 
         // 3. 应用右上角半透明快捷按钮显示状态
         val showFloatingBtn = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
@@ -1246,6 +1282,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         webView.addJavascriptInterface(BlobDownloadBridge(), "STAndroidDownloader")
         // 注入多账户免解锁自动填入与保存桥接
         webView.addJavascriptInterface(AccountManagerBridge(), "STAccountBridge")
+        // 注入切后台 AI 回复完成提醒桥接
+        webView.addJavascriptInterface(ReplyNotifyBridge(), "STReplyNotifyBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -1281,6 +1319,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 CookieManager.getInstance().flush()
                 injectDownloadHelperScript()
                 injectPasswordHelperScript()
+                injectReplyNotifyScript()
             }
 
             override fun onReceivedError(
@@ -2802,6 +2841,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (settingsDialog?.isShowing == true) return
 
         val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null)
+        val layoutSettingsRoot = dialogView.findViewById<LinearLayout>(R.id.layoutSettingsRoot)
         val tvSettingsClockTime = dialogView.findViewById<TextView>(R.id.tvSettingsClockTime)
         val tvSettingsClockDate = dialogView.findViewById<TextView>(R.id.tvSettingsClockDate)
         val etServerUrl = dialogView.findViewById<EditText>(R.id.etServerUrl)
@@ -2809,6 +2849,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val btnManageAccounts = dialogView.findViewById<Button>(R.id.btnManageAccounts)
         val switchKeepScreenOn = dialogView.findViewById<SwitchCompat>(R.id.switchKeepScreenOn)
         val switchKeepBgAlive = dialogView.findViewById<SwitchCompat>(R.id.switchKeepBgAlive)
+        val switchBgReplyNotify = dialogView.findViewById<SwitchCompat>(R.id.switchBgReplyNotify)
         val switchBackInPageNav = dialogView.findViewById<SwitchCompat>(R.id.switchBackInPageNav)
         val switchOpenExternalBrowser = dialogView.findViewById<SwitchCompat>(R.id.switchOpenExternalBrowser)
         val switchShowBattery = dialogView.findViewById<SwitchCompat>(R.id.switchShowBattery)
@@ -2869,6 +2910,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         switchKeepScreenOn.isChecked = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
         switchKeepBgAlive.isChecked = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
+        switchBgReplyNotify.isChecked = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
         switchBackInPageNav.isChecked = prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
         switchOpenExternalBrowser.isChecked = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
 
@@ -2900,13 +2942,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         switchTriggerShake.isChecked = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
         switchTriggerTripleTap.isChecked = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
 
-        // 设置面板顶部实时大时钟（带秒，跟随 12/24 小时制设置）
+        // 设置面板顶部实时大时钟（带秒，跟随 12/24 小时制设置；固定尺寸且移出 ScrollView，不触发重排）
+        var lastClockDateStr = ""
         fun updateSettingsClock() {
             tvSettingsClockTime.text = formatClockText(
                 includeSeconds = true,
                 is12Hour = switchTime12h.isChecked
             )
-            tvSettingsClockDate.text = formatClockDate()
+            val dateStr = formatClockDate()
+            if (dateStr != lastClockDateStr) {
+                lastClockDateStr = dateStr
+                tvSettingsClockDate.text = dateStr
+            }
         }
         val settingsClockRunnable = object : Runnable {
             override fun run() {
@@ -2930,6 +2977,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.edit().putBoolean(KEY_KEEP_BG_ALIVE, isChecked).apply()
             applyKeepBackgroundAlive(isChecked, askBatteryOptimization = isChecked)
             val msgRes = if (isChecked) R.string.bg_alive_enabled else R.string.bg_alive_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        // 实时切换“后台生成完成提醒”开关（切后台后 AI 回复完毕推送系统通知）
+        switchBgReplyNotify.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_BG_REPLY_NOTIFY, isChecked).apply()
+            if (isChecked) {
+                ensureReplyNotificationChannel()
+                requestNotificationPermissionIfNeeded()
+            } else {
+                cancelBackgroundReplyNotification()
+            }
+            val msgRes = if (isChecked) R.string.bg_reply_notify_enabled else R.string.bg_reply_notify_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
@@ -3063,6 +3123,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val dialog = builder.create()
         dialog.setOnShowListener {
+            // 非首次启动时，不让顶部地址输入框默认抢焦点，彻底杜绝上下滑动时被 ScrollView 强行拉回顶部
+            if (!isFirstLaunch) {
+                etServerUrl.clearFocus()
+                layoutSettingsRoot.requestFocus()
+            }
+
             val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
             positiveBtn.setOnClickListener {
                 val rawInput = etServerUrl.text?.toString()?.trim().orEmpty()
@@ -3082,6 +3148,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     .putString(KEY_SERVER_URL, normalized)
                     .putBoolean(KEY_KEEP_SCREEN_ON, switchKeepScreenOn.isChecked)
                     .putBoolean(KEY_KEEP_BG_ALIVE, switchKeepBgAlive.isChecked)
+                    .putBoolean(KEY_BG_REPLY_NOTIFY, switchBgReplyNotify.isChecked)
                     .putBoolean(KEY_BACK_IN_PAGE_NAV, switchBackInPageNav.isChecked)
                     .putBoolean(KEY_OPEN_EXTERNAL_BROWSER, switchOpenExternalBrowser.isChecked)
                     .putBoolean(KEY_SHOW_FLOATING_BTN, switchShowFloatingBtn.isChecked)
@@ -3131,9 +3198,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.3.0" } ?: "1.3.0"
+            info.versionName?.trim()?.ifEmpty { "1.3.2" } ?: "1.3.2"
         } catch (_: Exception) {
-            "1.3.0"
+            "1.3.2"
         }
     }
 
@@ -3176,6 +3243,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val digits = seg.takeWhile { it.isDigit() }
             digits.toIntOrNull() ?: 0
         }
+    }
+
+    /**
+     * 比较两个版本分段：a > b 返回 1，a < b 返回 -1，相等返回 0
+     */
+    private fun compareVersionParts(a: List<Int>, b: List<Int>): Int {
+        val maxLen = maxOf(a.size, b.size)
+        for (i in 0 until maxLen) {
+            val x = a.getOrElse(i) { 0 }
+            val y = b.getOrElse(i) { 0 }
+            if (x != y) return if (x > y) 1 else -1
+        }
+        return 0
     }
 
     private fun formatFileSize(bytes: Long): String {
@@ -3251,8 +3331,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }.start()
     }
 
-    private fun fetchLatestGitHubRelease(): GitHubReleaseInfo {
-        val conn = (URL(GITHUB_API_LATEST_RELEASE).openConnection() as HttpURLConnection).apply {
+    /**
+     * 读取单个 GitHub 接口并解析为 JSONObject
+     */
+    private fun fetchReleaseJsonObject(url: String): JSONObject {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
             requestMethod = "GET"
             connectTimeout = 12000
             readTimeout = 12000
@@ -3266,45 +3349,105 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 throw IllegalStateException("GitHub API HTTP $code")
             }
             val bodyText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
-            val json = JSONObject(bodyText)
-            val tagName = json.optString("tag_name").trim()
-            if (tagName.isEmpty()) {
-                throw IllegalStateException("未读取到有效发布版本号")
-            }
-            val releaseName = json.optString("name").trim().ifEmpty { tagName }
-            val releaseBody = json.optString("body").trim()
-            val htmlUrl = json.optString("html_url").trim().ifEmpty { GITHUB_RELEASES_LATEST_URL }
-
-            var apkUrl: String? = null
-            var apkName: String? = null
-            var apkSize = 0L
-            val assets = json.optJSONArray("assets")
-            if (assets != null) {
-                for (i in 0 until assets.length()) {
-                    val asset = assets.optJSONObject(i) ?: continue
-                    val name = asset.optString("name").trim()
-                    val downloadUrl = asset.optString("browser_download_url").trim()
-                    if (name.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotEmpty()) {
-                        apkUrl = downloadUrl
-                        apkName = name
-                        apkSize = asset.optLong("size", 0L)
-                        break
-                    }
-                }
-            }
-
-            return GitHubReleaseInfo(
-                tagName = tagName,
-                releaseName = releaseName,
-                body = releaseBody,
-                htmlUrl = htmlUrl,
-                apkDownloadUrl = apkUrl,
-                apkFileName = apkName,
-                apkSizeBytes = apkSize
-            )
+            return JSONObject(bodyText)
         } finally {
             conn.disconnect()
         }
+    }
+
+    /**
+     * 读取 GitHub 发行版列表（包含 beta 等预发行版本）
+     */
+    private fun fetchReleasesJsonArray(url: String): List<JSONObject> {
+        val conn = (URL(url).openConnection() as HttpURLConnection).apply {
+            requestMethod = "GET"
+            connectTimeout = 12000
+            readTimeout = 12000
+            instanceFollowRedirects = true
+            setRequestProperty("Accept", "application/vnd.github+json")
+            setRequestProperty("User-Agent", "SillyTavernViewer-Android/${getCurrentAppVersionName()}")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) {
+                throw IllegalStateException("GitHub API HTTP $code")
+            }
+            val bodyText = conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() }
+            val arr = JSONArray(bodyText)
+            val result = mutableListOf<JSONObject>()
+            for (i in 0 until arr.length()) {
+                arr.optJSONObject(i)?.let { result.add(it) }
+            }
+            return result
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun fetchLatestGitHubRelease(): GitHubReleaseInfo {
+        // 同时请求「latest 接口」和「发行版列表接口」：
+        // - latest：不受列表缓存影响（但会忽略预发行版本）
+        // - 列表：能拿到 beta 等预发行版本（但 GitHub 侧存在几分钟的列表缓存延迟）
+        // 两边都取回后按版本号取最高者，既不怕列表缓存，也不会漏掉 beta。
+        val candidates = mutableListOf<JSONObject>()
+        runCatching { fetchReleaseJsonObject(GITHUB_API_LATEST_RELEASE) }
+            .getOrNull()?.let { candidates.add(it) }
+        runCatching { fetchReleasesJsonArray(GITHUB_API_RELEASES_LIST) }
+            .getOrNull()?.forEach { candidates.add(it) }
+
+        if (candidates.isEmpty()) {
+            throw IllegalStateException("无法从 GitHub 读取发行版信息")
+        }
+
+        var bestRelease: JSONObject? = null
+        var bestParts: List<Int> = listOf(0)
+        for (rel in candidates) {
+            if (rel.optBoolean("draft", false)) continue
+            val tag = rel.optString("tag_name").trim()
+            if (tag.isEmpty()) continue
+            val parts = parseVersionParts(tag)
+            if (bestRelease == null || compareVersionParts(parts, bestParts) > 0) {
+                bestRelease = rel
+                bestParts = parts
+            }
+        }
+        val json = bestRelease ?: throw IllegalStateException("未找到有效发布版本")
+
+        val tagName = json.optString("tag_name").trim()
+        if (tagName.isEmpty()) {
+            throw IllegalStateException("未读取到有效发布版本号")
+        }
+        val releaseName = json.optString("name").trim().ifEmpty { tagName }
+        val releaseBody = json.optString("body").trim()
+        val htmlUrl = json.optString("html_url").trim().ifEmpty { GITHUB_RELEASES_LATEST_URL }
+
+        var apkUrl: String? = null
+        var apkName: String? = null
+        var apkSize = 0L
+        val assets = json.optJSONArray("assets")
+        if (assets != null) {
+            for (i in 0 until assets.length()) {
+                val asset = assets.optJSONObject(i) ?: continue
+                val name = asset.optString("name").trim()
+                val downloadUrl = asset.optString("browser_download_url").trim()
+                if (name.endsWith(".apk", ignoreCase = true) && downloadUrl.isNotEmpty()) {
+                    apkUrl = downloadUrl
+                    apkName = name
+                    apkSize = asset.optLong("size", 0L)
+                    break
+                }
+            }
+        }
+
+        return GitHubReleaseInfo(
+            tagName = tagName,
+            releaseName = releaseName,
+            body = releaseBody,
+            htmlUrl = htmlUrl,
+            apkDownloadUrl = apkUrl,
+            apkFileName = apkName,
+            apkSizeBytes = apkSize
+        )
     }
 
     /**
@@ -3614,6 +3757,267 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
+     * 供 WebView 调用的“切后台 AI 回复完成提醒”桥接类
+     */
+    inner class ReplyNotifyBridge {
+        @JavascriptInterface
+        fun onReplyFinished(characterName: String?) {
+            runOnUiThread {
+                if (!prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) return@runOnUiThread
+                // 仅在 App 切到后台或息屏时弹出系统提醒，前台正在看屏幕时不打扰
+                if (isActivityResumed) return@runOnUiThread
+                val now = SystemClock.elapsedRealtime()
+                if (now - lastReplyNotificationTime < 2500L) return@runOnUiThread
+                lastReplyNotificationTime = now
+                showBackgroundReplyNotification(characterName)
+            }
+        }
+    }
+
+    private fun ensureReplyNotificationChannel() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val manager = getSystemService(NotificationManager::class.java) ?: return
+            val channel = NotificationChannel(
+                REPLY_NOTIFY_CHANNEL_ID,
+                "AI 回复完成提醒",
+                NotificationManager.IMPORTANCE_HIGH
+            ).apply {
+                description = "切到后台时，酒馆 AI 消息生成完毕后弹出提醒"
+                enableVibration(true)
+                enableLights(true)
+            }
+            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun requestNotificationPermissionIfNeeded() {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) {
+                try {
+                    notificationPermissionLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+                } catch (_: Exception) {
+                }
+            }
+        }
+    }
+
+    /**
+     * 弹出隐私友好的 AI 回复完成系统通知（不把聊天正文暴露在锁屏上，点击直接切回酒馆）
+     */
+    private fun showBackgroundReplyNotification(characterName: String?) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+            val granted = ContextCompat.checkSelfPermission(
+                this,
+                Manifest.permission.POST_NOTIFICATIONS
+            ) == PackageManager.PERMISSION_GRANTED
+            if (!granted) return
+        }
+
+        ensureReplyNotificationChannel()
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            REPLY_NOTIFICATION_ID,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val cleanName = characterName?.trim().orEmpty()
+        val title = if (cleanName.isNotEmpty()) {
+            "「$cleanName」已回复"
+        } else {
+            "SillyTavern AI 已回复"
+        }
+
+        val notification = NotificationCompat.Builder(this, REPLY_NOTIFY_CHANNEL_ID)
+            .setSmallIcon(R.drawable.ic_notify)
+            .setContentTitle(title)
+            .setContentText("消息已生成完毕，点击返回酒馆查看")
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setCategory(NotificationCompat.CATEGORY_MESSAGE)
+            .setPriority(NotificationCompat.PRIORITY_HIGH)
+            .setDefaults(NotificationCompat.DEFAULT_ALL)
+            .build()
+
+        try {
+            manager.notify(REPLY_NOTIFICATION_ID, notification)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun cancelBackgroundReplyNotification() {
+        try {
+            val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            manager?.cancel(REPLY_NOTIFICATION_ID)
+        } catch (_: Exception) {
+        }
+    }
+
+    /**
+     * 注入 SillyTavern 生成状态监听器：
+     * - 监听停止按钮 (#mes_stop) / 生成中状态由「生成中 -> 生成完成」的切换；
+     * - 辅以 #chat 末尾 AI 消息节点监听，兼容非流式极速回复；
+     * - 生成完成后回调 Android 原生侧，若此时 App 处于后台则立即推送系统通知。
+     */
+    private fun injectReplyNotifyScript() {
+        val js = """
+            (function() {
+                if (window.__stReplyNotifyHooked) return;
+                window.__stReplyNotifyHooked = true;
+
+                var bootTime = Date.now();
+                var wasGenerating = false;
+                var settleTimer = null;
+                var pollTimer = null;
+                var lastKnownAiMesId = -1;
+                var lastNotifiedKey = '';
+
+                function isElementVisible(el) {
+                    if (!el) return false;
+                    var style = window.getComputedStyle(el);
+                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+                        return false;
+                    }
+                    var rect = el.getBoundingClientRect();
+                    return rect.width > 0 && rect.height > 0;
+                }
+
+                function isGeneratingNow() {
+                    if (!document.getElementById('chat')) return false;
+                    var stopBtn = document.getElementById('mes_stop');
+                    if (stopBtn && isElementVisible(stopBtn)) return true;
+                    if (document.body && document.body.classList.contains('generating')) return true;
+                    var sendForm = document.getElementById('send_form');
+                    if (sendForm && sendForm.classList.contains('generating')) return true;
+                    var sendBtn = document.getElementById('send_but');
+                    if (sendBtn && (sendBtn.classList.contains('displayNone') || window.getComputedStyle(sendBtn).display === 'none')) {
+                        if (stopBtn) return true;
+                    }
+                    return false;
+                }
+
+                function getLastAiMessageInfo() {
+                    var chat = document.getElementById('chat');
+                    if (!chat) return null;
+                    var aiMsgs = chat.querySelectorAll('.mes[is_user="false"]');
+                    if (!aiMsgs || aiMsgs.length === 0) return null;
+                    var last = aiMsgs[aiMsgs.length - 1];
+                    var mesIdAttr = last.getAttribute('mesid');
+                    var mesId = mesIdAttr !== null ? parseInt(mesIdAttr, 10) : aiMsgs.length - 1;
+                    var swipeId = last.getAttribute('swipeid') || '0';
+                    var nameEl = last.querySelector('.name_text, .ch_name');
+                    var chName = nameEl ? (nameEl.textContent || '').trim() : '';
+                    var textEl = last.querySelector('.mes_text');
+                    var textLen = textEl ? (textEl.textContent || '').trim().length : 0;
+                    return {
+                        mesId: isNaN(mesId) ? -1 : mesId,
+                        swipeId: swipeId,
+                        chName: chName,
+                        textLen: textLen
+                    };
+                }
+
+                function initBaseline() {
+                    var info = getLastAiMessageInfo();
+                    if (info && info.mesId >= 0) {
+                        lastKnownAiMesId = info.mesId;
+                        lastNotifiedKey = info.mesId + '|' + info.swipeId + '|' + info.textLen;
+                    }
+                }
+
+                function emitReplyFinishedIfNeeded() {
+                    if (isGeneratingNow()) return;
+                    var info = getLastAiMessageInfo();
+                    if (!info || info.textLen === 0) return;
+                    var sig = info.mesId + '|' + info.swipeId + '|' + info.textLen;
+                    if (sig === lastNotifiedKey) return;
+                    lastNotifiedKey = sig;
+                    lastKnownAiMesId = info.mesId;
+                    if (window.STReplyNotifyBridge) {
+                        window.STReplyNotifyBridge.onReplyFinished(info.chName || '');
+                    }
+                }
+
+                function stopPolling() {
+                    if (pollTimer) {
+                        clearInterval(pollTimer);
+                        pollTimer = null;
+                    }
+                }
+
+                function checkGenerationState() {
+                    var generating = isGeneratingNow();
+                    if (generating) {
+                        wasGenerating = true;
+                        if (settleTimer) {
+                            clearTimeout(settleTimer);
+                            settleTimer = null;
+                        }
+                        if (!pollTimer) {
+                            pollTimer = setInterval(checkGenerationState, 900);
+                        }
+                        return;
+                    }
+
+                    if (wasGenerating && !generating) {
+                        wasGenerating = false;
+                        stopPolling();
+                        if (settleTimer) clearTimeout(settleTimer);
+                        settleTimer = setTimeout(function() {
+                            emitReplyFinishedIfNeeded();
+                        }, 500);
+                    }
+                }
+
+                initBaseline();
+                setTimeout(initBaseline, 2500);
+
+                var observer = new MutationObserver(function(mutations) {
+                    checkGenerationState();
+
+                    // 非流式极速回复兜底：页面加载满 4 秒后，若在后台出现单条新增 AI 消息并稳定 1.4 秒，也触发提醒
+                    if (Date.now() - bootTime < 4000) return;
+                    if (!window.__stInBackground) {
+                        var cur = getLastAiMessageInfo();
+                        if (cur && cur.mesId > lastKnownAiMesId) {
+                            lastKnownAiMesId = cur.mesId;
+                        }
+                        return;
+                    }
+                    if (!wasGenerating && !isGeneratingNow()) {
+                        var info = getLastAiMessageInfo();
+                        if (info && lastKnownAiMesId >= 0 && info.mesId === lastKnownAiMesId + 1 && info.textLen > 0) {
+                            if (settleTimer) clearTimeout(settleTimer);
+                            settleTimer = setTimeout(function() {
+                                emitReplyFinishedIfNeeded();
+                            }, 1400);
+                        }
+                    }
+                });
+
+                if (document.body) {
+                    observer.observe(document.body, {
+                        childList: true,
+                        subtree: true,
+                        attributes: true,
+                        attributeFilter: ['style', 'class']
+                    });
+                }
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
+    /**
      * 摇一摇手机触发设置弹窗（仅在开启“摇一摇手机呼出设置”开关时生效）
      */
     override fun onSensorChanged(event: SensorEvent?) {
@@ -3644,6 +4048,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        cancelBackgroundReplyNotification()
+        webView.evaluateJavascript("window.__stInBackground = false;", null)
         hideSystemBars()
         updateShakeSensorRegistration()
         if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) {
@@ -3664,6 +4070,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onPause() {
         isActivityResumed = false
+        webView.evaluateJavascript("window.__stInBackground = true;", null)
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
