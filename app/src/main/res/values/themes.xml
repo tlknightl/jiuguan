@@ -12,4 +12,16 @@
         <!-- 适配刘海屏/挖孔屏延伸显示 -->
         <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="o_mr1">shortEdges</item>
     </style>
+
+    <!-- 显式深色弹窗主题（直接挂载在 Activity 上下文，避免 createConfigurationContext 导致 WindowManager.BadTokenException 闪退） -->
+    <style name="Theme.SillyTavernViewer.Dialog.Dark" parent="Theme.AppCompat.Dialog.Alert">
+        <item name="colorAccent">#D4A359</item>
+        <item name="colorControlActivated">#D4A359</item>
+    </style>
+
+    <!-- 显式浅色弹窗主题 -->
+    <style name="Theme.SillyTavernViewer.Dialog.Light" parent="Theme.AppCompat.Light.Dialog.Alert">
+        <item name="colorAccent">#B88332</item>
+        <item name="colorControlActivated">#B88332</item>
+    </style>
 </resources>

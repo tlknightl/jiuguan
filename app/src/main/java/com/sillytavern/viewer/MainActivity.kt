@@ -76,7 +76,6 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
-import androidx.appcompat.app.AppCompatDelegate
 import androidx.appcompat.view.ContextThemeWrapper
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.NotificationCompat
@@ -319,17 +318,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        // 在 super.onCreate 前提前应用用户选定的深浅色模式（不闪白）
-        val earlyPrefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        applyAppCompatNightMode(earlyPrefs.getInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM))
-
         super.onCreate(savedInstanceState)
 
         // 开启沉浸式边到边布局
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
-        prefs = earlyPrefs
+        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
@@ -433,16 +428,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val leftPadding = maxOf(tappableInsets.left, if (avoidCutout) cutoutInsets.left else 0)
             val rightPadding = maxOf(tappableInsets.right, if (avoidCutout) cutoutInsets.right else 0)
 
-            if (view.paddingLeft != leftPadding ||
-                view.paddingTop != topPadding ||
-                view.paddingRight != rightPadding ||
+            val prevTop = view.paddingTop
+            val prevLeft = view.paddingLeft
+            val prevRight = view.paddingRight
+            if (prevLeft != leftPadding ||
+                prevTop != topPadding ||
+                prevRight != rightPadding ||
                 view.paddingBottom != bottomPadding
             ) {
                 view.setPadding(leftPadding, topPadding, rightPadding, bottomPadding)
                 view.post {
-                    applySavedGearPosition()
-                    applySavedBatteryPosition()
-                    applySavedTimePosition()
+                    if (isImeVisible && prevTop == topPadding && prevLeft == leftPadding && prevRight == rightPadding) {
+                        // 仅因软键盘弹出导致底部收缩时，不按比例重置浮标，避免浮标乱跳
+                        clampGearIndicatorIntoBounds()
+                        clampBatteryIndicatorIntoBounds()
+                        clampTimeIndicatorIntoBounds()
+                    } else {
+                        applySavedGearPosition()
+                        applySavedBatteryPosition()
+                        applySavedTimePosition()
+                    }
                 }
             }
 
@@ -460,39 +465,35 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 深浅色主题模式管理（不重建 Activity、不刷新酒馆 WebView，所有设置与提示弹窗即时切换深浅色）
+     * 深浅色主题模式管理：
+     * 直接基于 Activity 本身包装显式 Dark/Light 弹窗主题，保留 Activity 的 WindowToken（彻底避免 BadTokenException 闪退），
+     * 同时不污染 Activity 的 uiMode 配置、不重建 Activity、绝不刷新酒馆 WebView。
      */
-    private fun applyAppCompatNightMode(themeMode: Int) {
-        val delegateMode = when (themeMode) {
-            THEME_DARK -> AppCompatDelegate.MODE_NIGHT_YES
-            THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
-            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
-        }
-        AppCompatDelegate.setDefaultNightMode(delegateMode)
-    }
-
     private fun isEffectiveDarkMode(): Boolean {
         return when (prefs.getInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM)) {
             THEME_DARK -> true
             THEME_LIGHT -> false
             else -> {
-                val sysNight = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                val sysNight = applicationContext.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
                 sysNight == Configuration.UI_MODE_NIGHT_YES
             }
         }
     }
 
-    private fun getThemedDialogContext(): Context {
-        val nightBits = if (isEffectiveDarkMode()) {
-            Configuration.UI_MODE_NIGHT_YES
+    private fun getDialogThemeResId(): Int {
+        return if (isEffectiveDarkMode()) {
+            R.style.Theme_SillyTavernViewer_Dialog_Dark
         } else {
-            Configuration.UI_MODE_NIGHT_NO
+            R.style.Theme_SillyTavernViewer_Dialog_Light
         }
-        val cfg = Configuration(resources.configuration).apply {
-            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightBits
-        }
-        val nightCtx = createConfigurationContext(cfg)
-        return ContextThemeWrapper(nightCtx, R.style.Theme_SillyTavernViewer)
+    }
+
+    private fun getThemedDialogContext(): Context {
+        return ContextThemeWrapper(this, getDialogThemeResId())
+    }
+
+    private fun newThemedAlertDialogBuilder(): AlertDialog.Builder {
+        return AlertDialog.Builder(this, getDialogThemeResId())
     }
 
     /**
@@ -819,6 +820,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             btnQuickSettings.x = (maxX - dp(10)).coerceIn(minX, maxX)
             btnQuickSettings.y = (minY + dp(10)).coerceIn(minY, maxY)
         }
+    }
+
+    private fun clampGearIndicatorIntoBounds() {
+        val rootW = rootContainer.width
+        val rootH = rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+        val b = getSafeOverlayBounds(btnQuickSettings)
+        btnQuickSettings.x = btnQuickSettings.x.coerceIn(b[0], b[1])
+        btnQuickSettings.y = btnQuickSettings.y.coerceIn(b[2], b[3])
     }
 
     /**
@@ -1595,7 +1605,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 handler: SslErrorHandler,
                 error: SslError?
             ) {
-                AlertDialog.Builder(getThemedDialogContext())
+                newThemedAlertDialogBuilder()
                     .setTitle("证书不受信任")
                     .setMessage(
                         "该地址的 HTTPS 证书无效或已过期，常见于自建服务器未配置正式证书。\n\n" +
@@ -2712,7 +2722,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(cbRemember)
         container.addView(cbAutoLogin)
 
-        val authDialog = AlertDialog.Builder(themedCtx)
+        val authDialog = newThemedAlertDialogBuilder()
             .setTitle("酒馆需要登录 ($host)")
             .setView(container)
             .setCancelable(false)
@@ -2856,7 +2866,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             root.addView(row)
         }
 
-        managerDialog = AlertDialog.Builder(themedCtx)
+        managerDialog = newThemedAlertDialogBuilder()
             .setTitle("多账户管理 (免设备解锁码自动填充)")
             .setView(root)
             .setPositiveButton("+ 新增账户") { _, _ ->
@@ -2913,7 +2923,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(etPass)
         container.addView(cbSetDefault)
 
-        AlertDialog.Builder(themedCtx)
+        newThemedAlertDialogBuilder()
             .setTitle(if (existing == null) "新增酒馆账户" else "编辑账户：${existing.username}")
             .setView(container)
             .setPositiveButton("保存") { _, _ ->
@@ -3340,7 +3350,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         // 使用自定义顶部栏（含标题 + 右上角深浅色切换按钮），不再调用系统默认 setTitle
-        val builder = AlertDialog.Builder(themedCtx)
+        val builder = newThemedAlertDialogBuilder()
             .setView(dialogView)
             .setCancelable(!isFirstLaunch)
             .setPositiveButton(R.string.btn_save_and_load, null)
@@ -3358,7 +3368,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         btnToggleTheme.setOnClickListener {
             val nextMode = if (isEffectiveDarkMode()) THEME_LIGHT else THEME_DARK
             prefs.edit().putInt(KEY_THEME_MODE, nextMode).apply()
-            applyAppCompatNightMode(nextMode)
             val toastRes = if (nextMode == THEME_DARK) {
                 R.string.theme_switch_dark_toast
             } else {
@@ -3377,7 +3386,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         btnToggleTheme.setOnLongClickListener {
             prefs.edit().putInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM).apply()
-            applyAppCompatNightMode(THEME_FOLLOW_SYSTEM)
             Toast.makeText(this, getString(R.string.theme_switch_system_toast), Toast.LENGTH_SHORT).show()
             val currentDraft = etServerUrl.text?.toString()
             val savedScrollY = scrollSettingsBody.scrollY
@@ -3393,6 +3401,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         dialog.setOnShowListener {
             styleDialogButtonsToPreventMisalignment(dialog)
+
+            // 自适应限制设置列表高度：既不会因为内容过长把弹窗撑出屏幕/压成 0 高，也不会在内容少时留大块空白
+            scrollSettingsBody.post {
+                val contentHeight = scrollSettingsBody.getChildAt(0)?.height ?: 0
+                val screenHeight = resources.displayMetrics.heightPixels
+                val maxBodyHeight = (screenHeight * 0.60f).toInt()
+                val targetHeight = if (contentHeight > 0) minOf(contentHeight, maxBodyHeight) else maxBodyHeight
+                if (targetHeight > 0) {
+                    val lp = scrollSettingsBody.layoutParams
+                    if (lp.height != targetHeight || lp is LinearLayout.LayoutParams && lp.weight != 0f) {
+                        lp.height = targetHeight
+                        if (lp is LinearLayout.LayoutParams) {
+                            lp.weight = 0f
+                        }
+                        scrollSettingsBody.layoutParams = lp
+                    }
+                }
+            }
+
             // 非首次启动时，不让顶部地址输入框默认抢焦点，彻底杜绝上下滑动时被 ScrollView 强行拉回顶部
             if (!isFirstLaunch) {
                 etServerUrl.clearFocus()
@@ -3591,7 +3618,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     isCheckingUpdate = false
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (isManual) {
-                        AlertDialog.Builder(getThemedDialogContext())
+                        newThemedAlertDialogBuilder()
                             .setTitle("检查更新失败 (GitHub)")
                             .setMessage(
                                 "无法连接到 GitHub 官方接口检查新版本（可能是当前网络环境访问 GitHub 受限）。\n\n" +
@@ -3774,7 +3801,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             addView(container)
         }
 
-        val builder = AlertDialog.Builder(themedCtx)
+        val builder = newThemedAlertDialogBuilder()
             .setTitle("发现新版本 (GitHub)")
             .setView(scrollWrapper)
 
@@ -3842,7 +3869,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(tvStatus)
         container.addView(pb)
 
-        val progressDialog = AlertDialog.Builder(themedCtx)
+        val progressDialog = newThemedAlertDialogBuilder()
             .setTitle("下载更新 (GitHub)")
             .setView(container)
             .setCancelable(false)
@@ -3963,7 +3990,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 runOnUiThread {
                     progressDialog.dismiss()
                     if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
-                    AlertDialog.Builder(getThemedDialogContext())
+                    newThemedAlertDialogBuilder()
                         .setTitle("下载更新失败 (GitHub)")
                         .setMessage(
                             "从 GitHub 下载安装包时中断或超时。\n\n" +
@@ -3995,7 +4022,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             pendingInstallApkFile = apkFile
-            AlertDialog.Builder(getThemedDialogContext())
+            newThemedAlertDialogBuilder()
                 .setTitle("需要允许安装更新")
                 .setMessage("系统要求先开启「允许安装未知应用」权限，授权后返回本软件将自动继续安装新版本。")
                 .setPositiveButton("前往开启") { _, _ ->
