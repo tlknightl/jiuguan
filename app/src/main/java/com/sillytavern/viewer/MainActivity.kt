@@ -14,6 +14,7 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.content.SharedPreferences
 import android.content.pm.PackageManager
+import android.content.res.Configuration
 import android.graphics.Color
 import android.hardware.Sensor
 import android.hardware.SensorEvent
@@ -34,6 +35,7 @@ import android.provider.Settings
 import android.text.InputType
 import android.text.SpannableString
 import android.text.Spanned
+import android.text.TextUtils
 import android.text.style.RelativeSizeSpan
 import android.util.Base64
 import android.util.TypedValue
@@ -65,6 +67,7 @@ import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.Spinner
 import android.widget.TextView
@@ -73,6 +76,8 @@ import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDelegate
+import androidx.appcompat.view.ContextThemeWrapper
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -104,15 +109,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_KEEP_BG_ALIVE = "keep_bg_alive"
         private const val KEY_BG_REPLY_NOTIFY = "bg_reply_notify"
         private const val KEY_ASKED_NOTIF_PERM = "asked_notif_perm"
+        private const val KEY_AVOID_CUTOUT = "avoid_cutout"
         private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
+
+        // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）
+        private const val KEY_THEME_MODE = "ui_theme_mode"
+        private const val THEME_FOLLOW_SYSTEM = 0
+        private const val THEME_LIGHT = 1
+        private const val THEME_DARK = 2
 
         // 切后台 AI 回复完成提醒通知通道与 ID
         private const val REPLY_NOTIFY_CHANNEL_ID = "st_ai_reply_notify"
         private const val REPLY_NOTIFICATION_ID = 1002
 
-        // 设置面板呼出方式（三者可多选，但至少保留一项）
+        // 设置面板呼出方式（三者可多选，但至少保留一项）+ 小齿轮可拖动位置记忆
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
+        private const val KEY_GEAR_POS_X_RATIO = "gear_pos_x_ratio"
+        private const val KEY_GEAR_POS_Y_RATIO = "gear_pos_y_ratio"
         private const val KEY_TRIGGER_SHAKE = "trigger_shake"
         private const val KEY_TRIGGER_TRIPLE_TAP = "trigger_triple_tap"
 
@@ -305,13 +319,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onCreate(savedInstanceState: Bundle?) {
+        // 在 super.onCreate 前提前应用用户选定的深浅色模式（不闪白）
+        val earlyPrefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        applyAppCompatNightMode(earlyPrefs.getInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM))
+
         super.onCreate(savedInstanceState)
 
         // 开启沉浸式边到边布局
         WindowCompat.setDecorFitsSystemWindows(window, false)
         setContentView(R.layout.activity_main)
 
-        prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        prefs = earlyPrefs
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
@@ -348,17 +366,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             requestNotificationPermissionIfNeeded()
         }
 
-        // 3. 应用右上角半透明快捷按钮显示状态
-        val showFloatingBtn = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
-        applyFloatingButtonVisibility(showFloatingBtn)
-        btnQuickSettings.setOnClickListener {
-            showSettingsDialog(isFirstLaunch = false)
-        }
-        btnQuickSettings.setOnLongClickListener {
-            Toast.makeText(this, "正在刷新酒馆页面…", Toast.LENGTH_SHORT).show()
-            webView.reload()
-            true
-        }
+        // 3. 初始化可自由拖动的小齿轮快捷按钮（默认右上角安全区，支持短按打开设置、长按刷新、拖动挪位）
+        setupFloatingGearButton()
 
         // 3.5 初始化极简纯数字可拖动电量百分比显示 & 时间显示
         setupBatteryIndicator()
@@ -394,11 +403,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 沉浸式全屏 + 软键盘自动顶起页面（adjustResize 兼容实现）
-     * 核心修复：仅隐藏顶部状态栏（statusBars），不将底部导航栏放进沉浸隐藏模式，
-     * 从而彻底切断 Android 底层 SystemUI“侧滑返回/点击三键 -> 顺带把顶部时间电量栏一起弹出来”的硬绑定联动！
-     * - 全面屏手势模式：tappableElement.bottom == 0，页面依然 100% 铺满屏幕到底部；
-     * - 传统三键模式：自动给底部/侧边避让三键高度，三键可直接点击且不遮挡酒馆输入框。
+     * 沉浸式全屏 + 软键盘自动顶起页面（adjustResize 兼容实现） + 顶部挖孔/刘海安全区避让
+     * - 仅隐藏顶部状态栏（statusBars），不将底部导航栏放进沉浸隐藏模式，切断侧滑/三键弹顶栏联动；
+     * - 开启“避让顶部挖孔/刘海区”时自动读取 displayCutout 安全边距，解决右上角挖孔/双挖孔/大 R 角机型顶部遮挡问题。
      */
     private fun setupImmersiveFullscreenAndKeyboardResize() {
         window.statusBarColor = Color.TRANSPARENT
@@ -414,17 +421,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val imeInsets = windowInsets.getInsets(WindowInsetsCompat.Type.ime())
             val isImeVisible = windowInsets.isVisible(WindowInsetsCompat.Type.ime())
             val tappableInsets = windowInsets.getInsets(WindowInsetsCompat.Type.tappableElement())
+            val cutoutInsets = windowInsets.getInsets(WindowInsetsCompat.Type.displayCutout())
+            val avoidCutout = prefs.getBoolean(KEY_AVOID_CUTOUT, true)
 
-            // 软键盘弹出时以键盘高度为准，否则仅避让三键导航栏（全面屏手势下 tappableInsets 为 0）
-            val bottomPadding = maxOf(if (isImeVisible) imeInsets.bottom else 0, tappableInsets.bottom)
-            val leftPadding = tappableInsets.left
-            val rightPadding = tappableInsets.right
+            val topPadding = if (avoidCutout) cutoutInsets.top else 0
+            val bottomPadding = maxOf(
+                if (isImeVisible) imeInsets.bottom else 0,
+                tappableInsets.bottom,
+                if (avoidCutout) cutoutInsets.bottom else 0
+            )
+            val leftPadding = maxOf(tappableInsets.left, if (avoidCutout) cutoutInsets.left else 0)
+            val rightPadding = maxOf(tappableInsets.right, if (avoidCutout) cutoutInsets.right else 0)
 
             if (view.paddingLeft != leftPadding ||
+                view.paddingTop != topPadding ||
                 view.paddingRight != rightPadding ||
                 view.paddingBottom != bottomPadding
             ) {
-                view.setPadding(leftPadding, 0, rightPadding, bottomPadding)
+                view.setPadding(leftPadding, topPadding, rightPadding, bottomPadding)
+                view.post {
+                    applySavedGearPosition()
+                    applySavedBatteryPosition()
+                    applySavedTimePosition()
+                }
             }
 
             // 仅当顶部状态栏在非顶部下拉场景下意外弹出时重新压回隐藏
@@ -437,6 +456,63 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
             WindowInsetsCompat.CONSUMED
+        }
+    }
+
+    /**
+     * 深浅色主题模式管理（不重建 Activity、不刷新酒馆 WebView，所有设置与提示弹窗即时切换深浅色）
+     */
+    private fun applyAppCompatNightMode(themeMode: Int) {
+        val delegateMode = when (themeMode) {
+            THEME_DARK -> AppCompatDelegate.MODE_NIGHT_YES
+            THEME_LIGHT -> AppCompatDelegate.MODE_NIGHT_NO
+            else -> AppCompatDelegate.MODE_NIGHT_FOLLOW_SYSTEM
+        }
+        AppCompatDelegate.setDefaultNightMode(delegateMode)
+    }
+
+    private fun isEffectiveDarkMode(): Boolean {
+        return when (prefs.getInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM)) {
+            THEME_DARK -> true
+            THEME_LIGHT -> false
+            else -> {
+                val sysNight = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
+                sysNight == Configuration.UI_MODE_NIGHT_YES
+            }
+        }
+    }
+
+    private fun getThemedDialogContext(): Context {
+        val nightBits = if (isEffectiveDarkMode()) {
+            Configuration.UI_MODE_NIGHT_YES
+        } else {
+            Configuration.UI_MODE_NIGHT_NO
+        }
+        val cfg = Configuration(resources.configuration).apply {
+            uiMode = (uiMode and Configuration.UI_MODE_NIGHT_MASK.inv()) or nightBits
+        }
+        val nightCtx = createConfigurationContext(cfg)
+        return ContextThemeWrapper(nightCtx, R.style.Theme_SillyTavernViewer)
+    }
+
+    /**
+     * 统一整理 AlertDialog 底部按钮，防止窄屏/大字号手机上按钮文字折成两行或上下错位
+     */
+    private fun styleDialogButtonsToPreventMisalignment(dialog: AlertDialog) {
+        val ids = intArrayOf(
+            AlertDialog.BUTTON_POSITIVE,
+            AlertDialog.BUTTON_NEGATIVE,
+            AlertDialog.BUTTON_NEUTRAL
+        )
+        for (id in ids) {
+            val btn = dialog.getButton(id) ?: continue
+            btn.maxLines = 1
+            btn.isSingleLine = true
+            btn.ellipsize = TextUtils.TruncateAt.END
+            btn.setPadding(dp(10), btn.paddingTop, dp(10), btn.paddingBottom)
+            (btn.parent as? LinearLayout)?.let { bar ->
+                bar.isBaselineAligned = false
+            }
         }
     }
 
@@ -618,6 +694,131 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun applyFloatingButtonVisibility(visible: Boolean) {
         btnQuickSettings.visibility = if (visible) View.VISIBLE else View.GONE
+        if (visible) {
+            btnQuickSettings.post { applySavedGearPosition() }
+        }
+    }
+
+    /**
+     * 计算浮标在 rootContainer 安全内容区内的活动边界（避开挖孔/刘海/三键导航栏）
+     */
+    private fun getSafeOverlayBounds(view: View): FloatArray {
+        val minX = rootContainer.paddingLeft.toFloat()
+        val minY = rootContainer.paddingTop.toFloat()
+        val maxX = (rootContainer.width - rootContainer.paddingRight - view.width)
+            .toFloat()
+            .coerceAtLeast(minX)
+        val maxY = (rootContainer.height - rootContainer.paddingBottom - view.height)
+            .toFloat()
+            .coerceAtLeast(minY)
+        return floatArrayOf(minX, maxX, minY, maxY)
+    }
+
+    /**
+     * 初始化可自由拖动的小齿轮按钮：
+     * - 默认停靠右上角安全区（自动避开挖孔屏摄像头与大圆角）；
+     * - 短按：打开设置弹窗；
+     * - 长按（未拖动）：快速刷新当前酒馆页面；
+     * - 按住拖动：随意挪到屏幕任意位置并永久记忆，避免遮挡酒馆顶部自带图标。
+     */
+    @SuppressLint("ClickableViewAccessibility")
+    private fun setupFloatingGearButton() {
+        val showFloatingBtn = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
+        applyFloatingButtonVisibility(showFloatingBtn)
+
+        var downRawX = 0f
+        var downRawY = 0f
+        var startX = 0f
+        var startY = 0f
+        var isDragging = false
+        var longPressTriggered = false
+
+        val longPressRunnable = Runnable {
+            if (!isDragging) {
+                longPressTriggered = true
+                Toast.makeText(this, "正在刷新酒馆页面…", Toast.LENGTH_SHORT).show()
+                webView.reload()
+            }
+        }
+
+        btnQuickSettings.setOnTouchListener { view, event ->
+            when (event.actionMasked) {
+                MotionEvent.ACTION_DOWN -> {
+                    downRawX = event.rawX
+                    downRawY = event.rawY
+                    startX = view.x
+                    startY = view.y
+                    isDragging = false
+                    longPressTriggered = false
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    mainHandler.postDelayed(longPressRunnable, 520L)
+                    true
+                }
+
+                MotionEvent.ACTION_MOVE -> {
+                    val dx = event.rawX - downRawX
+                    val dy = event.rawY - downRawY
+                    if (!isDragging && hypot(dx.toDouble(), dy.toDouble()) > touchSlopPx) {
+                        isDragging = true
+                        mainHandler.removeCallbacks(longPressRunnable)
+                    }
+                    if (isDragging) {
+                        val b = getSafeOverlayBounds(view)
+                        view.x = (startX + dx).coerceIn(b[0], b[1])
+                        view.y = (startY + dy).coerceIn(b[2], b[3])
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_UP -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    if (isDragging) {
+                        val b = getSafeOverlayBounds(view)
+                        val spanX = b[1] - b[0]
+                        val spanY = b[3] - b[2]
+                        val xRatio = if (spanX > 0f) ((view.x - b[0]) / spanX).coerceIn(0f, 1f) else 1f
+                        val yRatio = if (spanY > 0f) ((view.y - b[2]) / spanY).coerceIn(0f, 1f) else 0f
+                        prefs.edit()
+                            .putFloat(KEY_GEAR_POS_X_RATIO, xRatio)
+                            .putFloat(KEY_GEAR_POS_Y_RATIO, yRatio)
+                            .apply()
+                    } else if (!longPressTriggered) {
+                        showSettingsDialog(isFirstLaunch = false)
+                    }
+                    true
+                }
+
+                MotionEvent.ACTION_CANCEL -> {
+                    mainHandler.removeCallbacks(longPressRunnable)
+                    true
+                }
+
+                else -> false
+            }
+        }
+    }
+
+    private fun applySavedGearPosition() {
+        val rootW = rootContainer.width
+        val rootH = rootContainer.height
+        if (rootW <= 0 || rootH <= 0) return
+
+        val b = getSafeOverlayBounds(btnQuickSettings)
+        val minX = b[0]
+        val maxX = b[1]
+        val minY = b[2]
+        val maxY = b[3]
+
+        if (prefs.contains(KEY_GEAR_POS_X_RATIO) && prefs.contains(KEY_GEAR_POS_Y_RATIO)) {
+            val xRatio = prefs.getFloat(KEY_GEAR_POS_X_RATIO, 1f).coerceIn(0f, 1f)
+            val yRatio = prefs.getFloat(KEY_GEAR_POS_Y_RATIO, 0f).coerceIn(0f, 1f)
+            btnQuickSettings.x = (minX + xRatio * (maxX - minX)).coerceIn(minX, maxX)
+            btnQuickSettings.y = (minY + yRatio * (maxY - minY)).coerceIn(minY, maxY)
+        } else {
+            // 默认放在右上角安全区内（略低于顶栏，避开挖孔与圆角）
+            btnQuickSettings.x = (maxX - dp(10)).coerceIn(minX, maxX)
+            btnQuickSettings.y = (minY + dp(10)).coerceIn(minY, maxY)
+        }
     }
 
     /**
@@ -648,20 +849,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
-                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
-                    val newX = (startX + (event.rawX - downRawX)).coerceIn(0f, maxX)
-                    val newY = (startY + (event.rawY - downRawY)).coerceIn(0f, maxY)
-                    view.x = newX
-                    view.y = newY
+                    val b = getSafeOverlayBounds(view)
+                    view.x = (startX + (event.rawX - downRawX)).coerceIn(b[0], b[1])
+                    view.y = (startY + (event.rawY - downRawY)).coerceIn(b[2], b[3])
                     true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
-                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
-                    val xRatio = if (maxX > 0f) (view.x / maxX).coerceIn(0f, 1f) else 0f
-                    val yRatio = if (maxY > 0f) (view.y / maxY).coerceIn(0f, 1f) else 0f
+                    val b = getSafeOverlayBounds(view)
+                    val spanX = b[1] - b[0]
+                    val spanY = b[3] - b[2]
+                    val xRatio = if (spanX > 0f) ((view.x - b[0]) / spanX).coerceIn(0f, 1f) else 0f
+                    val yRatio = if (spanY > 0f) ((view.y - b[2]) / spanY).coerceIn(0f, 1f) else 0f
                     prefs.edit()
                         .putFloat(KEY_BATTERY_POS_X_RATIO, xRatio)
                         .putFloat(KEY_BATTERY_POS_Y_RATIO, yRatio)
@@ -703,20 +902,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 MotionEvent.ACTION_MOVE -> {
-                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
-                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
-                    val newX = (startX + (event.rawX - downRawX)).coerceIn(0f, maxX)
-                    val newY = (startY + (event.rawY - downRawY)).coerceIn(0f, maxY)
-                    view.x = newX
-                    view.y = newY
+                    val b = getSafeOverlayBounds(view)
+                    view.x = (startX + (event.rawX - downRawX)).coerceIn(b[0], b[1])
+                    view.y = (startY + (event.rawY - downRawY)).coerceIn(b[2], b[3])
                     true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
-                    val maxX = (rootContainer.width - view.width).coerceAtLeast(0).toFloat()
-                    val maxY = (rootContainer.height - view.height).coerceAtLeast(0).toFloat()
-                    val xRatio = if (maxX > 0f) (view.x / maxX).coerceIn(0f, 1f) else 0f
-                    val yRatio = if (maxY > 0f) (view.y / maxY).coerceIn(0f, 1f) else 0f
+                    val b = getSafeOverlayBounds(view)
+                    val spanX = b[1] - b[0]
+                    val spanY = b[3] - b[2]
+                    val xRatio = if (spanX > 0f) ((view.x - b[0]) / spanX).coerceIn(0f, 1f) else 0f
+                    val yRatio = if (spanY > 0f) ((view.y - b[2]) / spanY).coerceIn(0f, 1f) else 0f
                     prefs.edit()
                         .putFloat(KEY_TIME_POS_X_RATIO, xRatio)
                         .putFloat(KEY_TIME_POS_Y_RATIO, yRatio)
@@ -730,7 +927,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 在根容器首次完成布局或横竖屏切换导致宽高变化时，统一还原电量与时间两个浮标的位置并限制在屏幕内
+     * 在根容器首次完成布局或横竖屏切换导致宽高变化时，统一还原小齿轮、电量与时间三个浮标的位置并限制在安全区内
      */
     private fun setupFloatingIndicatorsBoundsWatcher() {
         rootContainer.addOnLayoutChangeListener { _, _, _, _, _, _, _, _, _ ->
@@ -739,6 +936,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (w > 0 && h > 0 && (w != lastOverlayRootWidth || h != lastOverlayRootHeight)) {
                 lastOverlayRootWidth = w
                 lastOverlayRootHeight = h
+                btnQuickSettings.post { applySavedGearPosition() }
                 tvBatteryIndicator.post { applySavedBatteryPosition() }
                 tvTimeIndicator.post { applySavedTimePosition() }
             }
@@ -767,18 +965,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val rootH = rootContainer.height
         if (rootW <= 0 || rootH <= 0) return
 
-        val maxX = (rootW - tvTimeIndicator.width).coerceAtLeast(0).toFloat()
-        val maxY = (rootH - tvTimeIndicator.height).coerceAtLeast(0).toFloat()
+        val b = getSafeOverlayBounds(tvTimeIndicator)
+        val minX = b[0]
+        val maxX = b[1]
+        val minY = b[2]
+        val maxY = b[3]
 
         if (prefs.contains(KEY_TIME_POS_X_RATIO) && prefs.contains(KEY_TIME_POS_Y_RATIO)) {
             val xRatio = prefs.getFloat(KEY_TIME_POS_X_RATIO, 0f).coerceIn(0f, 1f)
             val yRatio = prefs.getFloat(KEY_TIME_POS_Y_RATIO, 0f).coerceIn(0f, 1f)
-            tvTimeIndicator.x = (xRatio * maxX).coerceIn(0f, maxX)
-            tvTimeIndicator.y = (yRatio * maxY).coerceIn(0f, maxY)
+            tvTimeIndicator.x = (minX + xRatio * (maxX - minX)).coerceIn(minX, maxX)
+            tvTimeIndicator.y = (minY + yRatio * (maxY - minY)).coerceIn(minY, maxY)
         } else {
-            // 默认放在左上角电量百分比右侧，互不遮挡
-            tvTimeIndicator.x = dp(48).toFloat().coerceIn(0f, maxX)
-            tvTimeIndicator.y = dp(14).toFloat().coerceIn(0f, maxY)
+            // 默认放在左上角安全区电量百分比右侧，互不遮挡
+            tvTimeIndicator.x = (minX + dp(48)).coerceIn(minX, maxX)
+            tvTimeIndicator.y = (minY + dp(10)).coerceIn(minY, maxY)
         }
     }
 
@@ -786,10 +987,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val rootW = rootContainer.width
         val rootH = rootContainer.height
         if (rootW <= 0 || rootH <= 0) return
-        val maxX = (rootW - tvTimeIndicator.width).coerceAtLeast(0).toFloat()
-        val maxY = (rootH - tvTimeIndicator.height).coerceAtLeast(0).toFloat()
-        tvTimeIndicator.x = tvTimeIndicator.x.coerceIn(0f, maxX)
-        tvTimeIndicator.y = tvTimeIndicator.y.coerceIn(0f, maxY)
+        val b = getSafeOverlayBounds(tvTimeIndicator)
+        tvTimeIndicator.x = tvTimeIndicator.x.coerceIn(b[0], b[1])
+        tvTimeIndicator.y = tvTimeIndicator.y.coerceIn(b[2], b[3])
     }
 
     private fun registerTimeReceiver() {
@@ -878,18 +1078,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val rootH = rootContainer.height
         if (rootW <= 0 || rootH <= 0) return
 
-        val maxX = (rootW - tvBatteryIndicator.width).coerceAtLeast(0).toFloat()
-        val maxY = (rootH - tvBatteryIndicator.height).coerceAtLeast(0).toFloat()
+        val b = getSafeOverlayBounds(tvBatteryIndicator)
+        val minX = b[0]
+        val maxX = b[1]
+        val minY = b[2]
+        val maxY = b[3]
 
         if (prefs.contains(KEY_BATTERY_POS_X_RATIO) && prefs.contains(KEY_BATTERY_POS_Y_RATIO)) {
             val xRatio = prefs.getFloat(KEY_BATTERY_POS_X_RATIO, 0f).coerceIn(0f, 1f)
             val yRatio = prefs.getFloat(KEY_BATTERY_POS_Y_RATIO, 0f).coerceIn(0f, 1f)
-            tvBatteryIndicator.x = (xRatio * maxX).coerceIn(0f, maxX)
-            tvBatteryIndicator.y = (yRatio * maxY).coerceIn(0f, maxY)
+            tvBatteryIndicator.x = (minX + xRatio * (maxX - minX)).coerceIn(minX, maxX)
+            tvBatteryIndicator.y = (minY + yRatio * (maxY - minY)).coerceIn(minY, maxY)
         } else {
-            // 默认放在左上角不显眼位置（避开右上角小齿轮）
-            tvBatteryIndicator.x = dp(10).toFloat().coerceIn(0f, maxX)
-            tvBatteryIndicator.y = dp(14).toFloat().coerceIn(0f, maxY)
+            // 默认放在左上角安全区不显眼位置（避开挖孔与右上角小齿轮）
+            tvBatteryIndicator.x = (minX + dp(10)).coerceIn(minX, maxX)
+            tvBatteryIndicator.y = (minY + dp(10)).coerceIn(minY, maxY)
         }
     }
 
@@ -897,10 +1100,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val rootW = rootContainer.width
         val rootH = rootContainer.height
         if (rootW <= 0 || rootH <= 0) return
-        val maxX = (rootW - tvBatteryIndicator.width).coerceAtLeast(0).toFloat()
-        val maxY = (rootH - tvBatteryIndicator.height).coerceAtLeast(0).toFloat()
-        tvBatteryIndicator.x = tvBatteryIndicator.x.coerceIn(0f, maxX)
-        tvBatteryIndicator.y = tvBatteryIndicator.y.coerceIn(0f, maxY)
+        val b = getSafeOverlayBounds(tvBatteryIndicator)
+        tvBatteryIndicator.x = tvBatteryIndicator.x.coerceIn(b[0], b[1])
+        tvBatteryIndicator.y = tvBatteryIndicator.y.coerceIn(b[2], b[3])
     }
 
     private fun registerBatteryReceiver() {
@@ -1393,7 +1595,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 handler: SslErrorHandler,
                 error: SslError?
             ) {
-                AlertDialog.Builder(this@MainActivity)
+                AlertDialog.Builder(getThemedDialogContext())
                     .setTitle("证书不受信任")
                     .setMessage(
                         "该地址的 HTTPS 证书无效或已过期，常见于自建服务器未配置正式证书。\n\n" +
@@ -2422,15 +2624,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         realm: String,
         onCredentials: (String, String) -> Unit
     ) {
+        val themedCtx = getThemedDialogContext()
         val accounts = loadSavedAccounts()
         val defaultAccount = getDefaultSavedAccount()
 
-        val container = LinearLayout(this).apply {
+        val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(12), dp(22), dp(4))
         }
 
-        val etUser = EditText(this).apply {
+        val etUser = EditText(themedCtx).apply {
             hint = "用户名"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setSingleLine()
@@ -2438,7 +2641,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             }
         }
-        val etPass = EditText(this).apply {
+        val etPass = EditText(themedCtx).apply {
             hint = "密码"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
             setSingleLine()
@@ -2449,15 +2652,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         // 若已有保存的账户，顶部提供“选择已存账户”下拉框，点选立刻自动填好账号密码
         if (accounts.isNotEmpty()) {
-            val tvSelectLabel = TextView(this).apply {
+            val tvSelectLabel = TextView(themedCtx).apply {
                 text = "选择已保存的账户（点选自动填密码）："
                 textSize = 12.5f
                 setPadding(0, 0, 0, dp(4))
             }
-            val spinner = Spinner(this)
+            val spinner = Spinner(themedCtx)
             val labels = accounts.map { "账户：${it.username}" }
             val adapter = ArrayAdapter(
-                this,
+                themedCtx,
                 android.R.layout.simple_spinner_dropdown_item,
                 labels
             )
@@ -2496,12 +2699,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(etUser)
         container.addView(etPass)
 
-        val cbRemember = CheckBox(this).apply {
+        val cbRemember = CheckBox(themedCtx).apply {
             text = "记住此账号和密码（存到多账户列表）"
             isChecked = true
             textSize = 13f
         }
-        val cbAutoLogin = CheckBox(this).apply {
+        val cbAutoLogin = CheckBox(themedCtx).apply {
             text = "下次打开直接用此账户自动登录"
             isChecked = prefs.getBoolean(KEY_AUTO_LOGIN_HTTP_AUTH, true)
             textSize = 13f
@@ -2509,7 +2712,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(cbRemember)
         container.addView(cbAutoLogin)
 
-        AlertDialog.Builder(this)
+        val authDialog = AlertDialog.Builder(themedCtx)
             .setTitle("酒馆需要登录 ($host)")
             .setView(container)
             .setCancelable(false)
@@ -2531,7 +2734,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 })
             }
             .setNegativeButton("取消") { _, _ -> handler.cancel() }
-            .show()
+            .create()
+        authDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(authDialog) }
+        authDialog.show()
     }
 
     /**
@@ -2539,15 +2744,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 支持查看所有已保存账户、切换默认自动填充账户、新增账户、修改账号密码、删除账户。
      */
     private fun showAccountManagerDialog(onChanged: (() -> Unit)? = null) {
+        val themedCtx = getThemedDialogContext()
         val accounts = loadSavedAccounts()
         val defaultUser = getDefaultSavedAccount()?.username.orEmpty()
 
-        val root = LinearLayout(this).apply {
+        val root = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(8))
         }
 
-        val cbAutoFillWeb = CheckBox(this).apply {
+        val cbAutoFillWeb = CheckBox(themedCtx).apply {
             text = "打开网页登录页时自动填入默认账户密码"
             isChecked = prefs.getBoolean(KEY_AUTO_FILL_ON_LOAD, true)
             textSize = 13.5f
@@ -2556,7 +2762,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 onChanged?.invoke()
             }
         }
-        val cbAutoLoginHttp = CheckBox(this).apply {
+        val cbAutoLoginHttp = CheckBox(themedCtx).apply {
             text = "遇到弹窗认证时自动使用默认账户登录"
             isChecked = prefs.getBoolean(KEY_AUTO_LOGIN_HTTP_AUTH, true)
             textSize = 13.5f
@@ -2567,7 +2773,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         root.addView(cbAutoFillWeb)
         root.addView(cbAutoLoginHttp)
 
-        val listTitle = TextView(this).apply {
+        val listTitle = TextView(themedCtx).apply {
             text = if (accounts.isEmpty()) {
                 "\n当前还没有保存的账户。\n你可以点下方「+ 新增账户」提前填好，或在登录页面勾选「记住账号和密码」。"
             } else {
@@ -2582,12 +2788,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         for (acc in accounts) {
             val isDefault = acc.username.equals(defaultUser, ignoreCase = true)
-            val row = LinearLayout(this).apply {
+            val row = LinearLayout(themedCtx).apply {
                 orientation = LinearLayout.HORIZONTAL
+                isBaselineAligned = false
                 setPadding(dp(8), dp(8), dp(8), dp(8))
             }
 
-            val tvInfo = TextView(this).apply {
+            val tvInfo = TextView(themedCtx).apply {
                 layoutParams = LinearLayout.LayoutParams(
                     0,
                     ViewGroup.LayoutParams.WRAP_CONTENT,
@@ -2609,7 +2816,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
 
-            val btnEdit = Button(this).apply {
+            val btnEdit = Button(themedCtx).apply {
                 text = "编辑"
                 textSize = 12f
                 minWidth = 0
@@ -2624,7 +2831,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
 
-            val btnDel = Button(this).apply {
+            val btnDel = Button(themedCtx).apply {
                 text = "删除"
                 textSize = 12f
                 minWidth = 0
@@ -2649,7 +2856,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             root.addView(row)
         }
 
-        managerDialog = AlertDialog.Builder(this)
+        managerDialog = AlertDialog.Builder(themedCtx)
             .setTitle("多账户管理 (免设备解锁码自动填充)")
             .setView(root)
             .setPositiveButton("+ 新增账户") { _, _ ->
@@ -2663,6 +2870,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             .create()
 
+        managerDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(managerDialog) }
         managerDialog.show()
     }
 
@@ -2673,11 +2881,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         existing: SavedAccount?,
         onSaved: () -> Unit
     ) {
-        val container = LinearLayout(this).apply {
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(14), dp(22), dp(4))
         }
-        val etUser = EditText(this).apply {
+        val etUser = EditText(themedCtx).apply {
             hint = "账号 / 用户名（若酒馆只有密码框可填“默认用户”）"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
             setSingleLine()
@@ -2686,7 +2895,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             }
         }
-        val etPass = EditText(this).apply {
+        val etPass = EditText(themedCtx).apply {
             hint = "密码"
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD
             setSingleLine()
@@ -2695,7 +2904,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO
             }
         }
-        val cbSetDefault = CheckBox(this).apply {
+        val cbSetDefault = CheckBox(themedCtx).apply {
             text = "设为默认自动填入账户"
             isChecked = true
             textSize = 13.5f
@@ -2704,7 +2913,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(etPass)
         container.addView(cbSetDefault)
 
-        AlertDialog.Builder(this)
+        AlertDialog.Builder(themedCtx)
             .setTitle(if (existing == null) "新增酒馆账户" else "编辑账户：${existing.username}")
             .setView(container)
             .setPositiveButton("保存") { _, _ ->
@@ -2837,11 +3046,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * - 首次启动时必须填写或确认酒馆地址
      * - 平时可通过右上角半透明小按钮或“摇一摇手机”随时呼出
      */
-    private fun showSettingsDialog(isFirstLaunch: Boolean) {
+    private fun showSettingsDialog(
+        isFirstLaunch: Boolean,
+        draftUrl: String? = null,
+        initialScrollY: Int = 0
+    ) {
         if (settingsDialog?.isShowing == true) return
 
-        val dialogView = LayoutInflater.from(this).inflate(R.layout.dialog_settings, null)
+        val themedCtx = getThemedDialogContext()
+        val dialogView = LayoutInflater.from(themedCtx).inflate(R.layout.dialog_settings, null)
         val layoutSettingsRoot = dialogView.findViewById<LinearLayout>(R.id.layoutSettingsRoot)
+        val scrollSettingsBody = dialogView.findViewById<ScrollView>(R.id.scrollSettingsBody)
+        val btnToggleTheme = dialogView.findViewById<TextView>(R.id.btnToggleTheme)
         val tvSettingsClockTime = dialogView.findViewById<TextView>(R.id.tvSettingsClockTime)
         val tvSettingsClockDate = dialogView.findViewById<TextView>(R.id.tvSettingsClockDate)
         val etServerUrl = dialogView.findViewById<EditText>(R.id.etServerUrl)
@@ -2850,6 +3066,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val switchKeepScreenOn = dialogView.findViewById<SwitchCompat>(R.id.switchKeepScreenOn)
         val switchKeepBgAlive = dialogView.findViewById<SwitchCompat>(R.id.switchKeepBgAlive)
         val switchBgReplyNotify = dialogView.findViewById<SwitchCompat>(R.id.switchBgReplyNotify)
+        val switchAvoidCutout = dialogView.findViewById<SwitchCompat>(R.id.switchAvoidCutout)
         val switchBackInPageNav = dialogView.findViewById<SwitchCompat>(R.id.switchBackInPageNav)
         val switchOpenExternalBrowser = dialogView.findViewById<SwitchCompat>(R.id.switchOpenExternalBrowser)
         val switchShowBattery = dialogView.findViewById<SwitchCompat>(R.id.switchShowBattery)
@@ -2868,6 +3085,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val switchAutoCheckUpdate = dialogView.findViewById<SwitchCompat>(R.id.switchAutoCheckUpdate)
         val btnCheckUpdate = dialogView.findViewById<Button>(R.id.btnCheckUpdate)
         val btnOpenRepo = dialogView.findViewById<Button>(R.id.btnOpenRepo)
+
+        // 右上角深浅色一键切换按钮：短按深/浅秒切（不刷新酒馆 WebView），长按恢复跟随系统
+        val currentlyDark = isEffectiveDarkMode()
+        btnToggleTheme.text = if (currentlyDark) "🌙 深色" else "☀ 浅色"
 
         tvCurrentVersion.text = "当前版本：v${getCurrentAppVersionName()}"
         switchAutoCheckUpdate.isChecked = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
@@ -2902,8 +3123,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             })
         }
 
-        val currentUrl = prefs.getString(KEY_SERVER_URL, null)
-            ?.takeIf { it.isNotBlank() }
+        val currentUrl = draftUrl?.takeIf { it.isNotBlank() }
+            ?: prefs.getString(KEY_SERVER_URL, null)
+                ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_URL_TEMPLATE
         etServerUrl.setText(currentUrl)
         etServerUrl.setSelection(etServerUrl.text.length)
@@ -2911,6 +3133,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         switchKeepScreenOn.isChecked = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
         switchKeepBgAlive.isChecked = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
         switchBgReplyNotify.isChecked = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+        switchAvoidCutout.isChecked = prefs.getBoolean(KEY_AVOID_CUTOUT, true)
         switchBackInPageNav.isChecked = prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
         switchOpenExternalBrowser.isChecked = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
 
@@ -2990,6 +3213,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 cancelBackgroundReplyNotification()
             }
             val msgRes = if (isChecked) R.string.bg_reply_notify_enabled else R.string.bg_reply_notify_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        // 实时切换“避让顶部挖孔/刘海区”开关（解决右上角挖孔或大 R 角遮挡）
+        switchAvoidCutout.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_AVOID_CUTOUT, isChecked).apply()
+            ViewCompat.requestApplyInsets(rootContainer)
+            val msgRes = if (isChecked) R.string.avoid_cutout_enabled else R.string.avoid_cutout_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
@@ -3108,8 +3339,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
-        val builder = AlertDialog.Builder(this)
-            .setTitle(R.string.settings_title)
+        // 使用自定义顶部栏（含标题 + 右上角深浅色切换按钮），不再调用系统默认 setTitle
+        val builder = AlertDialog.Builder(themedCtx)
             .setView(dialogView)
             .setCancelable(!isFirstLaunch)
             .setPositiveButton(R.string.btn_save_and_load, null)
@@ -3122,11 +3353,53 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         val dialog = builder.create()
+
+        // 绑定右上角深浅色切换：点击即时切换深/浅色并原位重建弹窗（绝不刷新酒馆 WebView）；长按恢复跟随系统
+        btnToggleTheme.setOnClickListener {
+            val nextMode = if (isEffectiveDarkMode()) THEME_LIGHT else THEME_DARK
+            prefs.edit().putInt(KEY_THEME_MODE, nextMode).apply()
+            applyAppCompatNightMode(nextMode)
+            val toastRes = if (nextMode == THEME_DARK) {
+                R.string.theme_switch_dark_toast
+            } else {
+                R.string.theme_switch_light_toast
+            }
+            Toast.makeText(this, getString(toastRes), Toast.LENGTH_SHORT).show()
+            val currentDraft = etServerUrl.text?.toString()
+            val savedScrollY = scrollSettingsBody.scrollY
+            settingsDialog = null
+            dialog.dismiss()
+            showSettingsDialog(
+                isFirstLaunch = isFirstLaunch,
+                draftUrl = currentDraft,
+                initialScrollY = savedScrollY
+            )
+        }
+        btnToggleTheme.setOnLongClickListener {
+            prefs.edit().putInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM).apply()
+            applyAppCompatNightMode(THEME_FOLLOW_SYSTEM)
+            Toast.makeText(this, getString(R.string.theme_switch_system_toast), Toast.LENGTH_SHORT).show()
+            val currentDraft = etServerUrl.text?.toString()
+            val savedScrollY = scrollSettingsBody.scrollY
+            settingsDialog = null
+            dialog.dismiss()
+            showSettingsDialog(
+                isFirstLaunch = isFirstLaunch,
+                draftUrl = currentDraft,
+                initialScrollY = savedScrollY
+            )
+            true
+        }
+
         dialog.setOnShowListener {
+            styleDialogButtonsToPreventMisalignment(dialog)
             // 非首次启动时，不让顶部地址输入框默认抢焦点，彻底杜绝上下滑动时被 ScrollView 强行拉回顶部
             if (!isFirstLaunch) {
                 etServerUrl.clearFocus()
                 layoutSettingsRoot.requestFocus()
+            }
+            if (initialScrollY > 0) {
+                scrollSettingsBody.post { scrollSettingsBody.scrollTo(0, initialScrollY) }
             }
 
             val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
@@ -3149,6 +3422,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     .putBoolean(KEY_KEEP_SCREEN_ON, switchKeepScreenOn.isChecked)
                     .putBoolean(KEY_KEEP_BG_ALIVE, switchKeepBgAlive.isChecked)
                     .putBoolean(KEY_BG_REPLY_NOTIFY, switchBgReplyNotify.isChecked)
+                    .putBoolean(KEY_AVOID_CUTOUT, switchAvoidCutout.isChecked)
                     .putBoolean(KEY_BACK_IN_PAGE_NAV, switchBackInPageNav.isChecked)
                     .putBoolean(KEY_OPEN_EXTERNAL_BROWSER, switchOpenExternalBrowser.isChecked)
                     .putBoolean(KEY_SHOW_FLOATING_BTN, switchShowFloatingBtn.isChecked)
@@ -3167,6 +3441,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     switchKeepBgAlive.isChecked,
                     askBatteryOptimization = switchKeepBgAlive.isChecked
                 )
+                ViewCompat.requestApplyInsets(rootContainer)
                 applyFloatingButtonVisibility(switchShowFloatingBtn.isChecked)
                 updateShakeSensorRegistration()
                 applyBatteryTextSize(chosenBatterySizeSp)
@@ -3180,6 +3455,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         dialog.setOnDismissListener {
             mainHandler.removeCallbacks(settingsClockRunnable)
+            if (settingsDialog === dialog) {
+                settingsDialog = null
+            }
             hideSystemBars()
         }
 
@@ -3198,9 +3476,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.3.2" } ?: "1.3.2"
+            info.versionName?.trim()?.ifEmpty { "1.3.3" } ?: "1.3.3"
         } catch (_: Exception) {
-            "1.3.2"
+            "1.3.3"
         }
     }
 
@@ -3313,7 +3591,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     isCheckingUpdate = false
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (isManual) {
-                        AlertDialog.Builder(this)
+                        AlertDialog.Builder(getThemedDialogContext())
                             .setTitle("检查更新失败 (GitHub)")
                             .setMessage(
                                 "无法连接到 GitHub 官方接口检查新版本（可能是当前网络环境访问 GitHub 受限）。\n\n" +
@@ -3465,37 +3743,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ""
         }
 
-        val container = LinearLayout(this).apply {
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(14), dp(22), dp(4))
         }
 
-        val tvVersion = TextView(this).apply {
+        val tvVersion = TextView(themedCtx).apply {
             text = "当前版本：v$currentVer\n最新版本：$displayRemote$sizeSuffix"
             textSize = 14f
         }
         container.addView(tvVersion)
 
         val notesText = release.body.ifBlank { "作者未填写本次更新日志，可前往 GitHub 查看详情。" }
-        val tvNotes = TextView(this).apply {
+        val tvNotes = TextView(themedCtx).apply {
             text = "\n更新内容：\n$notesText"
             textSize = 13f
             alpha = 0.85f
         }
         container.addView(tvNotes)
 
-        val cbIgnore = CheckBox(this).apply {
+        val cbIgnore = CheckBox(themedCtx).apply {
             text = "忽略此版本 ($displayRemote) 的启动更新提示"
             textSize = 12.5f
             setPadding(0, dp(10), 0, 0)
         }
         container.addView(cbIgnore)
 
-        val scrollWrapper = android.widget.ScrollView(this).apply {
+        val scrollWrapper = ScrollView(themedCtx).apply {
             addView(container)
         }
 
-        val builder = AlertDialog.Builder(this)
+        val builder = AlertDialog.Builder(themedCtx)
             .setTitle("发现新版本 (GitHub)")
             .setView(scrollWrapper)
 
@@ -3525,7 +3804,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         }
 
-        builder.show()
+        val updateDialog = builder.create()
+        updateDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(updateDialog) }
+        updateDialog.show()
     }
 
     /**
@@ -3538,16 +3819,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     ) {
         updateProgressDialog?.dismiss()
         val cancelled = AtomicBoolean(false)
+        val themedCtx = getThemedDialogContext()
 
-        val container = LinearLayout(this).apply {
+        val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(16), dp(22), dp(8))
         }
-        val tvStatus = TextView(this).apply {
+        val tvStatus = TextView(themedCtx).apply {
             text = "正在连接 GitHub 下载安装包…"
             textSize = 13.5f
         }
-        val pb = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+        val pb = ProgressBar(themedCtx, null, android.R.attr.progressBarStyleHorizontal).apply {
             max = 100
             isIndeterminate = true
             layoutParams = LinearLayout.LayoutParams(
@@ -3560,7 +3842,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(tvStatus)
         container.addView(pb)
 
-        val progressDialog = AlertDialog.Builder(this)
+        val progressDialog = AlertDialog.Builder(themedCtx)
             .setTitle("下载更新 (GitHub)")
             .setView(container)
             .setCancelable(false)
@@ -3681,7 +3963,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 runOnUiThread {
                     progressDialog.dismiss()
                     if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
-                    AlertDialog.Builder(this)
+                    AlertDialog.Builder(getThemedDialogContext())
                         .setTitle("下载更新失败 (GitHub)")
                         .setMessage(
                             "从 GitHub 下载安装包时中断或超时。\n\n" +
@@ -3713,7 +3995,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             pendingInstallApkFile = apkFile
-            AlertDialog.Builder(this)
+            AlertDialog.Builder(getThemedDialogContext())
                 .setTitle("需要允许安装更新")
                 .setMessage("系统要求先开启「允许安装未知应用」权限，授权后返回本软件将自动继续安装新版本。")
                 .setPositiveButton("前往开启") { _, _ ->
