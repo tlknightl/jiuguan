@@ -499,8 +499,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             loadTavernUrl(effectiveInitialUrl)
         }
 
-        // 8. 测试独立分支默认关闭启动自动更新检测（“更新的事情以后再说”，避免误弹出旧主线版本提示）
-        if (prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, false)) {
+        // 8. 启动后自动检查 GitHub 是否有新版本发布（可通过设置中的“启动时自动检查更新”开关控制）
+        if (prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)) {
             mainHandler.postDelayed({
                 if (!isFinishing && !isDestroyed) {
                     checkForUpdates(isManual = false)
@@ -3664,7 +3664,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isFirstLaunch: Boolean,
         draftUrl: String? = null,
         draftLabel: String? = null,
-        initialScrollY: Int = 0
+        initialScrollY: Int = 0,
+        fixedEasterEggIndex: Int? = null
     ) {
         if (settingsDialog?.isShowing == true || isFinishing || isDestroyed) return
 
@@ -3748,6 +3749,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val ivChevronUpdate = dialogView.findViewById<ImageView>(R.id.ivChevronUpdate)
 
         val tvConsoleFooterHint = dialogView.findViewById<TextView>(R.id.tvConsoleFooterHint)
+        val divEasterEgg = dialogView.findViewById<View>(R.id.divEasterEgg)
+        val tvConsoleEasterEgg = dialogView.findViewById<TextView>(R.id.tvConsoleEasterEgg)
 
         // 1. 统一着色与线条边框
         layoutSettingsRoot.background = palette.topSheetBackground(dpF(20), dp(1))
@@ -3811,6 +3814,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             it.setTextColor(palette.textSecondary)
         }
         tvConsoleFooterHint.setTextColor(palette.textSecondary)
+        divEasterEgg.setBackgroundColor(palette.divider)
+        var currentEasterEggIdx = fixedEasterEggIndex ?: ConsoleEasterEggs.pickRandomIndex()
+        tvConsoleEasterEgg.text = ConsoleEasterEggs.getPattern(currentEasterEggIdx)
+        tvConsoleEasterEgg.setTextColor(palette.textSecondary)
+        tvConsoleEasterEgg.setOnClickListener {
+            currentEasterEggIdx = ConsoleEasterEggs.pickRandomIndex(excludeIndex = currentEasterEggIdx)
+            tvConsoleEasterEgg.text = ConsoleEasterEggs.getPattern(currentEasterEggIdx)
+        }
         tvCurrentSiteUrl.setTextColor(palette.textSecondary)
         btnOpenAccountManager.setTextColor(palette.accent)
 
@@ -4216,7 +4227,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 isFirstLaunch = isFirstLaunch,
                 draftUrl = curDraftUrl,
                 draftLabel = curDraftLabel,
-                initialScrollY = savedScrollY
+                initialScrollY = savedScrollY,
+                fixedEasterEggIndex = currentEasterEggIdx
             )
         }
         btnToggleTheme.setOnLongClickListener {
@@ -4231,7 +4243,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 isFirstLaunch = isFirstLaunch,
                 draftUrl = curDraftUrl,
                 draftLabel = curDraftLabel,
-                initialScrollY = savedScrollY
+                initialScrollY = savedScrollY,
+                fixedEasterEggIndex = currentEasterEggIdx
             )
             true
         }
@@ -4683,7 +4696,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         val swAuto = SwitchCompat(themedCtx).apply {
             text = getString(R.string.auto_check_update)
-            isChecked = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, false)
+            isChecked = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
             textSize = 14f
         }
         swAuto.setOnCheckedChangeListener { _, isChecked ->
@@ -4970,9 +4983,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.0" } ?: "1.0"
+            info.versionName?.trim()?.ifEmpty { "1.4.0" } ?: "1.4.0"
         } catch (_: Exception) {
-            "1.0"
+            "1.4.0"
         }
     }
 

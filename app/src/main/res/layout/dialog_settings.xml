@@ -39,7 +39,7 @@
             android:paddingTop="2dp"
             android:paddingEnd="7dp"
             android:paddingBottom="2dp"
-            android:text="v1.0"
+            android:text="v1.4.0"
             android:textSize="10.5sp" />
 
         <View
@@ -699,7 +699,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:maxLines="1"
-                        android:text="v1.0"
+                        android:text="v1.4.0"
                         android:textSize="11.5sp" />
 
                     <ImageView
@@ -719,6 +719,35 @@
                 android:paddingEnd="4dp"
                 android:text="提示：点击上方标签可立即切换酒馆；长按标签可编辑或删除；长按右上角主题图标可恢复跟随系统。"
                 android:textSize="11sp" />
+
+            <View
+                android:id="@+id/divEasterEgg"
+                android:layout_width="match_parent"
+                android:layout_height="1px"
+                android:layout_marginStart="24dp"
+                android:layout_marginTop="12dp"
+                android:layout_marginEnd="24dp"
+                android:layout_marginBottom="10dp" />
+
+            <HorizontalScrollView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_gravity="center_horizontal"
+                android:scrollbars="none">
+
+                <TextView
+                    android:id="@+id/tvConsoleEasterEgg"
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:alpha="0.82"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:fontFamily="monospace"
+                    android:includeFontPadding="false"
+                    android:lineSpacingMultiplier="0.96"
+                    android:padding="4dp"
+                    android:textSize="9.5sp" />
+            </HorizontalScrollView>
 
         </LinearLayout>
     </ScrollView>

@@ -8,22 +8,32 @@ android {
     compileSdk = 34
 
     defaultConfig {
-        applicationId = "com.sillytavern.viewer.doubao"
+        applicationId = "com.sillytavern.viewer"
         minSdk = 24
         targetSdk = 34
-        versionCode = 1
-        versionName = "1.0"
+        versionCode = 14
+        versionName = "1.4.0"
+    }
+
+    signingConfigs {
+        create("stable") {
+            storeFile = file("sillytavern-release.jks")
+            storePassword = "sillytavern"
+            keyAlias = "sillytavern"
+            keyPassword = "sillytavern"
+        }
     }
 
     buildTypes {
         debug {
             isMinifyEnabled = false
             isDebuggable = true
+            signingConfig = signingConfigs.getByName("stable")
         }
         release {
             isMinifyEnabled = true
             isShrinkResources = true
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName("stable")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
