@@ -3649,7 +3649,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         return when (mode) {
             NOTIFY_MODE_BANNER_SOUND -> "横幅+提示音"
             NOTIFY_MODE_BANNER_SILENT -> "静音横幅"
-            NOTIFY_MODE_SILENT_STATUS -> "静默图标"
+            NOTIFY_MODE_STATUS_BAR -> "静默图标"
             NOTIFY_MODE_VIBRATE_ONLY -> "仅震动"
             else -> "横幅+提示音"
         }
@@ -4048,7 +4048,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val modeFull = when (notifyMode) {
                     NOTIFY_MODE_BANNER_SOUND -> "横幅弹窗 + 提示音"
                     NOTIFY_MODE_BANNER_SILENT -> "仅横幅弹窗 (静音)"
-                    NOTIFY_MODE_SILENT_STATUS -> "仅通知栏静默图标"
+                    NOTIFY_MODE_STATUS_BAR -> "仅通知栏静默图标"
                     NOTIFY_MODE_VIBRATE_ONLY -> "仅震动提示 (不弹通知)"
                     else -> "横幅弹窗 + 提示音"
                 }
