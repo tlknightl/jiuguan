@@ -3,6 +3,7 @@ package com.sillytavern.viewer
 import android.Manifest
 import android.annotation.SuppressLint
 import android.app.Activity
+import android.app.Dialog
 import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -16,6 +17,8 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.drawable.ColorDrawable
+import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
@@ -44,11 +47,13 @@ import android.text.TextUtils
 import android.text.style.RelativeSizeSpan
 import android.util.Base64
 import android.util.TypedValue
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
@@ -71,17 +76,20 @@ import android.widget.Button
 import android.widget.CheckBox
 import android.widget.EditText
 import android.widget.FrameLayout
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.RadioButton
+import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.SeekBar
-import android.widget.Spinner
 import android.widget.TextView
 import android.widget.Toast
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
+import androidx.appcompat.app.AppCompatDialog
 import androidx.appcompat.view.ContextThemeWrapper
 import androidx.appcompat.widget.AppCompatSpinner
 import androidx.appcompat.widget.SwitchCompat
@@ -256,12 +264,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var sensorManager: SensorManager? = null
     private var accelerometer: Sensor? = null
     private var lastShakeTime: Long = 0L
-    private var settingsDialog: AlertDialog? = null
+    private var settingsDialog: Dialog? = null
 
     // 弹窗生命周期追踪（防止 Activity 销毁泄漏或重复堆叠）
     private var activeHttpAuthDialog: AlertDialog? = null
     private var activeAccountManagerDialog: AlertDialog? = null
     private var activeAddEditAccountDialog: AlertDialog? = null
+    private var activeBookmarkManagerDialog: AlertDialog? = null
+    private var activeAddEditBookmarkDialog: AlertDialog? = null
+    private var activeSubConsoleDialog: AlertDialog? = null
+    private var refreshConsoleUiCallback: (() -> Unit)? = null
     private var activeUpdateAvailableDialog: AlertDialog? = null
     private var activeUpdateErrorDialog: AlertDialog? = null
     private var activeSslDialog: AlertDialog? = null
@@ -474,15 +486,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
         setupBackPressInterceptor()
 
-        // 7. 检查本地持久化保存的酒馆地址：首次打开弹出输入框，已保存则直接加载（支持本机 127.0.0.1/localhost、局域网 IP 及云酒馆地址）
-        if (savedUrl.isEmpty()) {
+        // 7. 检查本地持久化保存的酒馆地址/书签：首次打开弹出控制台，已保存则直接加载
+        val initialBookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+        val activeBookmark = TavernBookmarkStore.getActiveBookmark(prefs, initialBookmarks)
+        val effectiveInitialUrl = savedUrl.ifEmpty { activeBookmark?.url.orEmpty() }
+        if (effectiveInitialUrl.isEmpty()) {
             showSettingsDialog(isFirstLaunch = true)
         } else {
-            loadTavernUrl(savedUrl)
+            if (savedUrl.isEmpty()) {
+                prefs.edit().putString(KEY_SERVER_URL, effectiveInitialUrl).apply()
+            }
+            loadTavernUrl(effectiveInitialUrl)
         }
 
-        // 8. 启动后延迟静默检查 GitHub 官方仓库新版本（若开启自动检查更新）
-        if (prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)) {
+        // 8. 测试独立分支默认关闭启动自动更新检测（“更新的事情以后再说”，避免误弹出旧主线版本提示）
+        if (prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, false)) {
             mainHandler.postDelayed({
                 if (!isFinishing && !isDestroyed) {
                     checkForUpdates(isManual = false)
@@ -584,6 +602,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun getThemedDialogContext(): Context {
         return ContextThemeWrapper(this, getDialogThemeResId())
+    }
+
+    private fun getBottomSheetThemeResId(): Int {
+        return if (isEffectiveDarkMode()) {
+            R.style.Theme_SillyTavernViewer_BottomSheet_Dark
+        } else {
+            R.style.Theme_SillyTavernViewer_BottomSheet_Light
+        }
+    }
+
+    private fun getBottomSheetContext(): Context {
+        return ContextThemeWrapper(this, getBottomSheetThemeResId())
+    }
+
+    private fun getCurrentConsolePalette(): ConsoleThemePalette {
+        return ConsoleThemePalette.forMode(isEffectiveDarkMode())
     }
 
     private fun newThemedAlertDialogBuilder(): AlertDialog.Builder {
@@ -2486,6 +2520,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val nextDef = accounts.firstOrNull()?.username.orEmpty()
             prefs.edit().putString(KEY_DEFAULT_ACCOUNT_USER, nextDef).apply()
         }
+        TavernBookmarkStore.clearAccountBinding(prefs, username)
         authCache.clear()
     }
 
@@ -2698,24 +2733,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                     var bar = document.createElement('div');
                     bar.className = '__st_account_helper_bar';
-                    bar.style.cssText = 'margin-top:8px;margin-bottom:8px;padding:10px 12px;background:rgba(28,26,36,0.92);border:1px solid rgba(212,163,89,0.45);border-radius:8px;color:#EAE6F2;font-size:13px;text-align:left;line-height:1.5;box-shadow:0 4px 12px rgba(0,0,0,0.35);';
+                    bar.style.cssText = 'margin-top:8px;margin-bottom:8px;padding:10px 12px;background:rgba(22,25,29,0.94);border:1px solid rgba(126,155,176,0.45);border-radius:8px;color:#E5E9EF;font-size:13px;text-align:left;line-height:1.5;box-shadow:0 4px 12px rgba(0,0,0,0.35);';
 
                     // 第一行：下拉选择已存账户 + 填入按钮 + 管理按钮
                     var rowTop = document.createElement('div');
                     rowTop.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
 
                     var selectEl = document.createElement('select');
-                    selectEl.style.cssText = 'flex:1;min-width:130px;padding:5px 8px;background:#121017;color:#F3C278;border:1px solid #453F59;border-radius:6px;font-size:13px;outline:none;';
+                    selectEl.style.cssText = 'flex:1;min-width:130px;padding:5px 8px;background:#111315;color:#E5E9EF;border:1px solid #2A2F36;border-radius:6px;font-size:13px;outline:none;';
 
                     var btnFill = document.createElement('button');
                     btnFill.type = 'button';
                     btnFill.textContent = '填入密码';
-                    btnFill.style.cssText = 'padding:5px 10px;background:#D4A359;color:#15131B;border:none;border-radius:6px;font-weight:bold;font-size:12.5px;cursor:pointer;';
+                    btnFill.style.cssText = 'padding:5px 10px;background:#7E9BB0;color:#0E1114;border:none;border-radius:6px;font-weight:bold;font-size:12.5px;cursor:pointer;';
 
                     var btnManage = document.createElement('button');
                     btnManage.type = 'button';
                     btnManage.textContent = '管理';
-                    btnManage.style.cssText = 'padding:5px 8px;background:#2C2838;color:#CFC9DC;border:1px solid #453F59;border-radius:6px;font-size:12px;cursor:pointer;';
+                    btnManage.style.cssText = 'padding:5px 8px;background:#1D2126;color:#D8DEE6;border:1px solid #2A2F36;border-radius:6px;font-size:12px;cursor:pointer;';
 
                     rowTop.appendChild(selectEl);
                     rowTop.appendChild(btnFill);
@@ -3445,6 +3480,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun dp(value: Int): Int =
         (value * resources.displayMetrics.density + 0.5f).toInt()
 
+    private fun dpF(value: Int): Float =
+        value * resources.displayMetrics.density
+
     private fun loadTavernUrl(rawUrl: String) {
         val finalUrl = normalizeServerUrl(rawUrl)
         if (finalUrl.isEmpty()) {
@@ -3488,8 +3526,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     body {
                         margin: 0;
                         padding: 24px;
-                        background: #131218;
-                        color: #EAE6F2;
+                        background: #111315;
+                        color: #E5E9EF;
                         font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
                         display: flex;
                         flex-direction: column;
@@ -3500,30 +3538,31 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     .card {
                         max-width: 420px;
-                        background: #1E1C26;
-                        border: 1px solid #353144;
+                        background: #1B1E22;
+                        border: 1px solid #2A2F36;
                         border-radius: 14px;
                         padding: 24px 20px;
                         box-shadow: 0 8px 24px rgba(0,0,0,0.45);
                     }
                     h2 {
                         margin: 0 0 10px;
-                        font-size: 19px;
-                        color: #F3C278;
+                        font-size: 18.5px;
+                        color: #E5E9EF;
                     }
                     p {
                         margin: 8px 0;
                         font-size: 13.5px;
                         line-height: 1.6;
-                        color: #BDB7CC;
+                        color: #8D96A3;
                         word-break: break-all;
                     }
                     .code {
                         display: inline-block;
-                        background: #121017;
+                        background: #14171A;
+                        border: 1px solid #2A2F36;
                         padding: 4px 8px;
                         border-radius: 6px;
-                        color: #E8A855;
+                        color: #7E9BB0;
                         font-family: monospace;
                         font-size: 12.5px;
                     }
@@ -3531,16 +3570,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         text-align: left;
                         margin-top: 14px;
                         padding: 12px;
-                        background: #16141D;
+                        background: #16191D;
+                        border: 1px solid #252A31;
                         border-radius: 8px;
                         font-size: 12.5px;
-                        color: #9E97B0;
+                        color: #8D96A3;
                     }
                     .btn {
                         margin-top: 16px;
                         display: inline-block;
-                        background: #D4A359;
-                        color: #15131B;
+                        background: #7E9BB0;
+                        color: #0E1114;
                         font-weight: 600;
                         padding: 10px 20px;
                         border-radius: 8px;
@@ -3569,7 +3609,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun ensureFirstLaunchSettingsIfNeeded() {
         val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
+        val hasBookmark = TavernBookmarkStore.loadBookmarks(prefs).isNotEmpty()
         if (savedUrl.isEmpty() &&
+            !hasBookmark &&
             !isFinishing &&
             !isDestroyed &&
             !isOverlayShowing() &&
@@ -3580,409 +3622,582 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun activateBookmarkAndLoad(bookmark: TavernBookmark, closeConsole: Boolean = true) {
+        TavernBookmarkStore.setActiveBookmark(prefs, bookmark)
+        if (bookmark.accountUser.isNotBlank()) {
+            val hasAcc = loadSavedAccounts().any {
+                it.username.equals(bookmark.accountUser, ignoreCase = true)
+            }
+            if (hasAcc) {
+                prefs.edit().putString(KEY_DEFAULT_ACCOUNT_USER, bookmark.accountUser).apply()
+                authCache.clear()
+                refreshWebPasswordHelper()
+            }
+        }
+        if (closeConsole) {
+            settingsDialog?.dismiss()
+        }
+        Toast.makeText(
+            this,
+            "已切换到「${TavernBookmarkStore.displayLabel(bookmark)}」",
+            Toast.LENGTH_SHORT
+        ).show()
+        loadTavernUrl(bookmark.url)
+    }
+
+    private fun getNotifyModeShortLabel(mode: Int): String {
+        return when (mode) {
+            NOTIFY_MODE_BANNER_SOUND -> "横幅+提示音"
+            NOTIFY_MODE_BANNER_SILENT -> "静音横幅"
+            NOTIFY_MODE_SILENT_STATUS -> "静默图标"
+            NOTIFY_MODE_VIBRATE_ONLY -> "仅震动"
+            else -> "横幅+提示音"
+        }
+    }
+
     /**
-     * 弹出酒馆地址管理与防息屏设置窗口
-     * - 首次启动时必须填写或确认酒馆地址
-     * - 平时可通过右上角半透明小按钮或“摇一摇手机”随时呼出
+     * 方案三「哑光极简控制台」：
+     * - 底部宽幅抽屉弹出（无窄边拥挤），深浅色全去黄字；
+     * - 顶部横向自定义酒馆书签快切 + 2×2 高频快捷开关磁贴 + 下方精简子项入口。
      */
     private fun showSettingsDialog(
         isFirstLaunch: Boolean,
         draftUrl: String? = null,
+        draftLabel: String? = null,
         initialScrollY: Int = 0
     ) {
         if (settingsDialog?.isShowing == true || isFinishing || isDestroyed) return
 
-        val themedCtx = getThemedDialogContext()
-        val dialogView = LayoutInflater.from(themedCtx).inflate(R.layout.dialog_settings, null)
+        val palette = getCurrentConsolePalette()
+        val sheetCtx = getBottomSheetContext()
+        val dialogView = LayoutInflater.from(sheetCtx).inflate(R.layout.dialog_settings, null)
+
         val layoutSettingsRoot = dialogView.findViewById<LinearLayout>(R.id.layoutSettingsRoot)
         val scrollSettingsBody = dialogView.findViewById<ScrollView>(R.id.scrollSettingsBody)
-        val btnToggleTheme = dialogView.findViewById<TextView>(R.id.btnToggleTheme)
-        val tvSettingsClockTime = dialogView.findViewById<TextView>(R.id.tvSettingsClockTime)
-        val tvSettingsClockDate = dialogView.findViewById<TextView>(R.id.tvSettingsClockDate)
+        val tvConsoleTitle = dialogView.findViewById<TextView>(R.id.tvConsoleTitle)
+        val tvConsoleVerBadge = dialogView.findViewById<TextView>(R.id.tvConsoleVerBadge)
+        val btnConsoleRefresh = dialogView.findViewById<FrameLayout>(R.id.btnConsoleRefresh)
+        val ivConsoleRefresh = dialogView.findViewById<ImageView>(R.id.ivConsoleRefresh)
+        val btnToggleTheme = dialogView.findViewById<FrameLayout>(R.id.btnToggleTheme)
+        val ivToggleTheme = dialogView.findViewById<ImageView>(R.id.ivToggleTheme)
+        val btnConsoleClose = dialogView.findViewById<FrameLayout>(R.id.btnConsoleClose)
+        val ivConsoleClose = dialogView.findViewById<ImageView>(R.id.ivConsoleClose)
+
+        val layoutFirstLaunchBox = dialogView.findViewById<LinearLayout>(R.id.layoutFirstLaunchBox)
+        val tvFirstLaunchTitle = dialogView.findViewById<TextView>(R.id.tvFirstLaunchTitle)
+        val tvFirstLaunchHint = dialogView.findViewById<TextView>(R.id.tvFirstLaunchHint)
+        val etFirstBookmarkLabel = dialogView.findViewById<EditText>(R.id.etFirstBookmarkLabel)
         val etServerUrl = dialogView.findViewById<EditText>(R.id.etServerUrl)
-        val tvSavedAccountsSummary = dialogView.findViewById<TextView>(R.id.tvSavedAccountsSummary)
-        val btnManageAccounts = dialogView.findViewById<Button>(R.id.btnManageAccounts)
-        val switchKeepScreenOn = dialogView.findViewById<SwitchCompat>(R.id.switchKeepScreenOn)
-        val switchKeepBgAlive = dialogView.findViewById<SwitchCompat>(R.id.switchKeepBgAlive)
-        val switchBgReplyNotify = dialogView.findViewById<SwitchCompat>(R.id.switchBgReplyNotify)
-        val layoutBgReplyNotifyOptions = dialogView.findViewById<LinearLayout>(R.id.layoutBgReplyNotifyOptions)
-        val spinnerBgReplyNotifyMode = dialogView.findViewById<Spinner>(R.id.spinnerBgReplyNotifyMode)
-        val switchBgReplyVibrate = dialogView.findViewById<SwitchCompat>(R.id.switchBgReplyVibrate)
-        val switchAvoidCutout = dialogView.findViewById<SwitchCompat>(R.id.switchAvoidCutout)
-        val switchBackInPageNav = dialogView.findViewById<SwitchCompat>(R.id.switchBackInPageNav)
-        val switchOpenExternalBrowser = dialogView.findViewById<SwitchCompat>(R.id.switchOpenExternalBrowser)
-        val switchShowBattery = dialogView.findViewById<SwitchCompat>(R.id.switchShowBattery)
-        val layoutBatterySize = dialogView.findViewById<LinearLayout>(R.id.layoutBatterySize)
-        val tvBatterySizeValue = dialogView.findViewById<TextView>(R.id.tvBatterySizeValue)
-        val seekBatterySize = dialogView.findViewById<SeekBar>(R.id.seekBatterySize)
-        val switchShowTime = dialogView.findViewById<SwitchCompat>(R.id.switchShowTime)
-        val layoutTimeSize = dialogView.findViewById<LinearLayout>(R.id.layoutTimeSize)
-        val tvTimeSizeValue = dialogView.findViewById<TextView>(R.id.tvTimeSizeValue)
-        val seekTimeSize = dialogView.findViewById<SeekBar>(R.id.seekTimeSize)
-        val switchTime12h = dialogView.findViewById<SwitchCompat>(R.id.switchTime12h)
-        val switchShowFloatingBtn = dialogView.findViewById<SwitchCompat>(R.id.switchShowFloatingBtn)
-        val switchTriggerShake = dialogView.findViewById<SwitchCompat>(R.id.switchTriggerShake)
-        val switchTriggerTripleTap = dialogView.findViewById<SwitchCompat>(R.id.switchTriggerTripleTap)
-        val tvCurrentVersion = dialogView.findViewById<TextView>(R.id.tvCurrentVersion)
-        val switchAutoCheckUpdate = dialogView.findViewById<SwitchCompat>(R.id.switchAutoCheckUpdate)
-        val btnCheckUpdate = dialogView.findViewById<Button>(R.id.btnCheckUpdate)
-        val btnOpenRepo = dialogView.findViewById<Button>(R.id.btnOpenRepo)
+        val btnFirstLaunchConnect = dialogView.findViewById<TextView>(R.id.btnFirstLaunchConnect)
 
-        // 右上角深浅色一键切换按钮：短按深/浅秒切（不刷新酒馆 WebView），长按恢复跟随系统
-        val currentlyDark = isEffectiveDarkMode()
-        btnToggleTheme.text = if (currentlyDark) "🌙 深色" else "☀ 浅色"
+        val layoutBookmarksSection = dialogView.findViewById<LinearLayout>(R.id.layoutBookmarksSection)
+        val containerBookmarkPills = dialogView.findViewById<LinearLayout>(R.id.containerBookmarkPills)
+        val tvCurrentSiteUrl = dialogView.findViewById<TextView>(R.id.tvCurrentSiteUrl)
+        val btnOpenAccountManager = dialogView.findViewById<TextView>(R.id.btnOpenAccountManager)
 
-        tvCurrentVersion.text = "当前版本：v${getCurrentAppVersionName()}"
-        switchAutoCheckUpdate.isChecked = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, true)
-        switchAutoCheckUpdate.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, isChecked).apply()
-            val msgRes = if (isChecked) R.string.update_auto_enabled else R.string.update_auto_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-        btnCheckUpdate.setOnClickListener {
-            checkForUpdates(isManual = true)
-        }
-        btnOpenRepo.setOnClickListener {
-            if (!isFirstLaunch || prefs.getString(KEY_SERVER_URL, null)?.isNotBlank() == true) {
-                settingsDialog?.dismiss()
-            }
-            openExternalOrOverlayUrl(GITHUB_REPO_URL)
-        }
+        val tileKeepScreenOn = dialogView.findViewById<LinearLayout>(R.id.tileKeepScreenOn)
+        val ivTileScreenOn = dialogView.findViewById<ImageView>(R.id.ivTileScreenOn)
+        val tvTileScreenOnTitle = dialogView.findViewById<TextView>(R.id.tvTileScreenOnTitle)
+        val dotTileScreenOn = dialogView.findViewById<View>(R.id.dotTileScreenOn)
+        val tvTileScreenOnStatus = dialogView.findViewById<TextView>(R.id.tvTileScreenOnStatus)
 
-        fun updateAccountsSummaryText() {
-            val list = loadSavedAccounts()
-            val def = getDefaultSavedAccount()
-            tvSavedAccountsSummary.text = if (list.isEmpty()) {
-                "已保存账户：0 个"
-            } else {
-                "已保存账户：${list.size} 个（默认：${def?.username.orEmpty()}）"
-            }
-        }
-        updateAccountsSummaryText()
+        val tileKeepBgAlive = dialogView.findViewById<LinearLayout>(R.id.tileKeepBgAlive)
+        val ivTileBgAlive = dialogView.findViewById<ImageView>(R.id.ivTileBgAlive)
+        val tvTileBgAliveTitle = dialogView.findViewById<TextView>(R.id.tvTileBgAliveTitle)
+        val dotTileBgAlive = dialogView.findViewById<View>(R.id.dotTileBgAlive)
+        val tvTileBgAliveStatus = dialogView.findViewById<TextView>(R.id.tvTileBgAliveStatus)
 
-        btnManageAccounts.setOnClickListener {
-            showAccountManagerDialog(onAccountsUpdated = {
-                updateAccountsSummaryText()
-                refreshWebPasswordHelper()
-            })
-        }
+        val tileBgReplyNotify = dialogView.findViewById<LinearLayout>(R.id.tileBgReplyNotify)
+        val ivTileReplyNotify = dialogView.findViewById<ImageView>(R.id.ivTileReplyNotify)
+        val tvTileReplyNotifyTitle = dialogView.findViewById<TextView>(R.id.tvTileReplyNotifyTitle)
+        val dotTileReplyNotify = dialogView.findViewById<View>(R.id.dotTileReplyNotify)
+        val tvTileReplyNotifyStatus = dialogView.findViewById<TextView>(R.id.tvTileReplyNotifyStatus)
 
-        val currentUrl = draftUrl
-            ?: prefs.getString(KEY_SERVER_URL, null)
-                ?.takeIf { it.isNotBlank() }
-            ?: DEFAULT_URL_TEMPLATE
-        etServerUrl.setText(currentUrl)
-        etServerUrl.setSelection(etServerUrl.text.length)
+        val tileBackInPageNav = dialogView.findViewById<LinearLayout>(R.id.tileBackInPageNav)
+        val ivTileBackNav = dialogView.findViewById<ImageView>(R.id.ivTileBackNav)
+        val tvTileBackNavTitle = dialogView.findViewById<TextView>(R.id.tvTileBackNavTitle)
+        val dotTileBackNav = dialogView.findViewById<View>(R.id.dotTileBackNav)
+        val tvTileBackNavStatus = dialogView.findViewById<TextView>(R.id.tvTileBackNavStatus)
 
-        switchKeepScreenOn.isChecked = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
-        switchKeepBgAlive.isChecked = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
+        val cardConsoleRows = dialogView.findViewById<LinearLayout>(R.id.cardConsoleRows)
+        val rowNotifySettings = dialogView.findViewById<LinearLayout>(R.id.rowNotifySettings)
+        val ivRowNotify = dialogView.findViewById<ImageView>(R.id.ivRowNotify)
+        val tvRowNotifyTitle = dialogView.findViewById<TextView>(R.id.tvRowNotifyTitle)
+        val tvRowNotifySummary = dialogView.findViewById<TextView>(R.id.tvRowNotifySummary)
+        val ivChevronNotify = dialogView.findViewById<ImageView>(R.id.ivChevronNotify)
+        val divRow1 = dialogView.findViewById<View>(R.id.divRow1)
 
-        val currentBgNotify = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
-        val currentNotifyMode = getReplyNotifyMode()
-        val currentVibrate = isReplyVibrateEnabled()
-        switchBgReplyNotify.isChecked = currentBgNotify
-        layoutBgReplyNotifyOptions.visibility = if (currentBgNotify) View.VISIBLE else View.GONE
+        val rowDisplaySettings = dialogView.findViewById<LinearLayout>(R.id.rowDisplaySettings)
+        val ivRowDisplay = dialogView.findViewById<ImageView>(R.id.ivRowDisplay)
+        val tvRowDisplayTitle = dialogView.findViewById<TextView>(R.id.tvRowDisplayTitle)
+        val tvRowDisplaySummary = dialogView.findViewById<TextView>(R.id.tvRowDisplaySummary)
+        val ivChevronDisplay = dialogView.findViewById<ImageView>(R.id.ivChevronDisplay)
+        val divRow2 = dialogView.findViewById<View>(R.id.divRow2)
 
-        val notifyModeLabels = listOf(
-            "横幅弹窗 + 提示音",
-            "仅横幅弹窗 (静音)",
-            "仅通知栏静默图标",
-            "仅震动提示 (不弹通知)"
+        val rowTriggerSettings = dialogView.findViewById<LinearLayout>(R.id.rowTriggerSettings)
+        val ivRowTrigger = dialogView.findViewById<ImageView>(R.id.ivRowTrigger)
+        val tvRowTriggerTitle = dialogView.findViewById<TextView>(R.id.tvRowTriggerTitle)
+        val tvRowTriggerSummary = dialogView.findViewById<TextView>(R.id.tvRowTriggerSummary)
+        val ivChevronTrigger = dialogView.findViewById<ImageView>(R.id.ivChevronTrigger)
+        val divRow3 = dialogView.findViewById<View>(R.id.divRow3)
+
+        val rowUpdateSettings = dialogView.findViewById<LinearLayout>(R.id.rowUpdateSettings)
+        val ivRowUpdate = dialogView.findViewById<ImageView>(R.id.ivRowUpdate)
+        val tvRowUpdateTitle = dialogView.findViewById<TextView>(R.id.tvRowUpdateTitle)
+        val tvRowUpdateVersion = dialogView.findViewById<TextView>(R.id.tvRowUpdateVersion)
+        val ivChevronUpdate = dialogView.findViewById<ImageView>(R.id.ivChevronUpdate)
+
+        val tvConsoleFooterHint = dialogView.findViewById<TextView>(R.id.tvConsoleFooterHint)
+
+        // 1. 统一着色与线条边框
+        layoutSettingsRoot.background = palette.topSheetBackground(dpF(20), dp(1))
+        tvConsoleTitle.setTextColor(palette.textPrimary)
+        tvConsoleVerBadge.text = "v${getCurrentAppVersionName()}"
+        tvConsoleVerBadge.setTextColor(palette.textSecondary)
+        tvConsoleVerBadge.background = palette.roundedCard(
+            fillColor = palette.surfacePill,
+            strokeColor = palette.borderSubtle,
+            strokePx = dp(1),
+            radiusPx = dpF(10)
         )
-        spinnerBgReplyNotifyMode.adapter = ArrayAdapter(
-            themedCtx,
-            android.R.layout.simple_spinner_dropdown_item,
-            notifyModeLabels
+
+        btnConsoleRefresh.background = palette.roundedCard(
+            fillColor = palette.surfacePill,
+            strokeColor = palette.borderSubtle,
+            strokePx = dp(1),
+            radiusPx = dpF(17)
         )
-        spinnerBgReplyNotifyMode.setSelection(currentNotifyMode, false)
+        ivConsoleRefresh.setColorFilter(palette.textPrimary)
 
-        var updatingVibrateSwitch = false
-        fun syncVibrateSwitchWithMode(mode: Int) {
-            updatingVibrateSwitch = true
-            if (mode == NOTIFY_MODE_VIBRATE_ONLY) {
-                switchBgReplyVibrate.isChecked = true
-                switchBgReplyVibrate.isEnabled = false
-            } else {
-                switchBgReplyVibrate.isEnabled = true
-                switchBgReplyVibrate.isChecked = isReplyVibrateEnabled()
-            }
-            updatingVibrateSwitch = false
+        btnToggleTheme.background = palette.roundedCard(
+            fillColor = palette.surfacePill,
+            strokeColor = palette.borderSubtle,
+            strokePx = dp(1),
+            radiusPx = dpF(17)
+        )
+        ivToggleTheme.setImageResource(
+            if (palette.isDark) R.drawable.ic_console_theme_dark else R.drawable.ic_console_theme_light
+        )
+        ivToggleTheme.setColorFilter(palette.textPrimary)
+
+        btnConsoleClose.background = palette.roundedCard(
+            fillColor = palette.surfacePill,
+            strokeColor = palette.borderSubtle,
+            strokePx = dp(1),
+            radiusPx = dpF(17)
+        )
+        ivConsoleClose.setColorFilter(palette.textPrimary)
+
+        cardConsoleRows.background = palette.roundedCard(
+            fillColor = palette.surfaceTile,
+            strokeColor = palette.borderSubtle,
+            strokePx = dp(1),
+            radiusPx = dpF(14)
+        )
+        divRow1.setBackgroundColor(palette.divider)
+        divRow2.setBackgroundColor(palette.divider)
+        divRow3.setBackgroundColor(palette.divider)
+
+        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowUpdate).forEach {
+            it.setColorFilter(palette.textSecondary)
         }
-        syncVibrateSwitchWithMode(currentNotifyMode)
+        listOf(ivChevronNotify, ivChevronDisplay, ivChevronTrigger, ivChevronUpdate).forEach {
+            it.setColorFilter(palette.textSecondary)
+        }
+        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowUpdateTitle).forEach {
+            it.setTextColor(palette.textPrimary)
+        }
+        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowUpdateVersion).forEach {
+            it.setTextColor(palette.textSecondary)
+        }
+        tvConsoleFooterHint.setTextColor(palette.textSecondary)
+        tvCurrentSiteUrl.setTextColor(palette.textSecondary)
+        btnOpenAccountManager.setTextColor(palette.accent)
 
-        switchAvoidCutout.isChecked = prefs.getBoolean(KEY_AVOID_CUTOUT, true)
-        switchBackInPageNav.isChecked = prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
-        switchOpenExternalBrowser.isChecked = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
-
-        val currentShowBattery = prefs.getBoolean(KEY_SHOW_BATTERY, true)
-        switchShowBattery.isChecked = currentShowBattery
-        layoutBatterySize.visibility = if (currentShowBattery) View.VISIBLE else View.GONE
-
-        val currentBatterySizeSp = prefs.getInt(KEY_BATTERY_SIZE_SP, BATTERY_DEFAULT_SIZE_SP)
-            .coerceIn(BATTERY_MIN_SIZE_SP, BATTERY_MAX_SIZE_SP)
-        seekBatterySize.max = BATTERY_MAX_SIZE_SP - BATTERY_MIN_SIZE_SP
-        seekBatterySize.progress = currentBatterySizeSp - BATTERY_MIN_SIZE_SP
-        tvBatterySizeValue.text = "字号：${currentBatterySizeSp}sp"
-
-        val currentShowTime = prefs.getBoolean(KEY_SHOW_TIME, true)
-        switchShowTime.isChecked = currentShowTime
-        layoutTimeSize.visibility = if (currentShowTime) View.VISIBLE else View.GONE
-
-        val currentTimeSizeSp = prefs.getInt(KEY_TIME_SIZE_SP, TIME_DEFAULT_SIZE_SP)
-            .coerceIn(TIME_MIN_SIZE_SP, TIME_MAX_SIZE_SP)
-        seekTimeSize.max = TIME_MAX_SIZE_SP - TIME_MIN_SIZE_SP
-        seekTimeSize.progress = currentTimeSizeSp - TIME_MIN_SIZE_SP
-        tvTimeSizeValue.text = "字号：${currentTimeSizeSp}sp"
-
-        val currentTime12h = prefs.getBoolean(KEY_TIME_12H_FORMAT, false)
-        switchTime12h.isChecked = currentTime12h
-
-        ensureAtLeastOneTriggerEnabled()
-        switchShowFloatingBtn.isChecked = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
-        switchTriggerShake.isChecked = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
-        switchTriggerTripleTap.isChecked = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
-
-        // 设置面板顶部实时大时钟（带秒，跟随 12/24 小时制设置；固定尺寸且移出 ScrollView，不触发重排）
-        var lastClockDateStr = ""
-        fun updateSettingsClock() {
-            tvSettingsClockTime.text = formatClockText(
-                includeSeconds = true,
-                is12Hour = switchTime12h.isChecked
+        // 首次连接输入框样式
+        layoutFirstLaunchBox.background = palette.roundedCard(
+            fillColor = palette.surfaceTile,
+            strokeColor = palette.borderSubtle,
+            strokePx = dp(1),
+            radiusPx = dpF(14)
+        )
+        tvFirstLaunchTitle.setTextColor(palette.textPrimary)
+        tvFirstLaunchHint.setTextColor(palette.textSecondary)
+        listOf(etFirstBookmarkLabel, etServerUrl).forEach { et ->
+            et.background = palette.roundedCard(
+                fillColor = palette.surfaceInput,
+                strokeColor = palette.borderSubtle,
+                strokePx = dp(1),
+                radiusPx = dpF(10)
             )
-            val dateStr = formatClockDate()
-            if (dateStr != lastClockDateStr) {
-                lastClockDateStr = dateStr
-                tvSettingsClockDate.text = dateStr
-            }
+            et.setTextColor(palette.textPrimary)
+            et.setHintTextColor(palette.textSecondary)
         }
-        val settingsClockRunnable = object : Runnable {
-            override fun run() {
-                updateSettingsClock()
-                mainHandler.postDelayed(this, 1000L)
-            }
-        }
-        updateSettingsClock()
-        mainHandler.postDelayed(settingsClockRunnable, 1000L)
+        btnFirstLaunchConnect.background = palette.roundedCard(
+            fillColor = palette.btnPrimaryBg,
+            strokeColor = palette.btnPrimaryBg,
+            strokePx = 0,
+            radiusPx = dpF(10)
+        )
+        btnFirstLaunchConnect.setTextColor(palette.btnPrimaryText)
 
-        // 实时切换保持屏幕常亮开关（拨动滑块立即生效并持久化保存，无需点“保存并连接”）
-        switchKeepScreenOn.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, isChecked).apply()
-            applyKeepScreenOn(isChecked)
-            val msgRes = if (isChecked) R.string.screen_on_enabled else R.string.screen_on_disabled
+        val createdDialog = AppCompatDialog(sheetCtx, getBottomSheetThemeResId())
+        createdDialog.setContentView(dialogView)
+        createdDialog.setCancelable(!isFirstLaunch)
+        createdDialog.setCanceledOnTouchOutside(!isFirstLaunch)
+
+        fun styleTileState(
+            tile: LinearLayout,
+            icon: ImageView,
+            title: TextView,
+            dot: View,
+            statusView: TextView,
+            enabled: Boolean,
+            statusText: String
+        ) {
+            tile.background = palette.roundedCard(
+                fillColor = if (enabled) palette.surfaceTileActive else palette.surfaceTile,
+                strokeColor = if (enabled) palette.borderActive else palette.borderSubtle,
+                strokePx = dp(1),
+                radiusPx = dpF(14)
+            )
+            icon.setColorFilter(if (enabled) palette.accent else palette.textSecondary)
+            title.setTextColor(palette.textPrimary)
+            dot.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (enabled) palette.statusOn else palette.statusOff)
+            }
+            statusView.text = statusText
+            statusView.setTextColor(palette.textSecondary)
+        }
+
+        fun renderBookmarkPills(bookmarks: List<TavernBookmark>, active: TavernBookmark?) {
+            containerBookmarkPills.removeAllViews()
+            for (bm in bookmarks) {
+                val isSelected = active != null && bm.id == active.id
+                val pill = LinearLayout(sheetCtx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = true
+                    isFocusable = true
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    background = palette.roundedCard(
+                        fillColor = if (isSelected) palette.surfacePillActive else palette.surfacePill,
+                        strokeColor = if (isSelected) palette.borderActive else palette.borderSubtle,
+                        strokePx = dp(1),
+                        radiusPx = dpF(18)
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = dp(8)
+                    }
+                }
+                if (isSelected) {
+                    val dot = View(sheetCtx).apply {
+                        layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
+                            marginEnd = dp(6)
+                        }
+                        background = GradientDrawable().apply {
+                            shape = GradientDrawable.OVAL
+                            setColor(palette.statusOn)
+                        }
+                    }
+                    pill.addView(dot)
+                }
+                val tvLabel = TextView(sheetCtx).apply {
+                    text = TavernBookmarkStore.displayLabel(bm)
+                    textSize = 12.5f
+                    maxLines = 1
+                    isSingleLine = true
+                    ellipsize = TextUtils.TruncateAt.END
+                    maxWidth = dp(150)
+                    setTextColor(if (isSelected) palette.textPrimary else palette.textSecondary)
+                }
+                pill.addView(tvLabel)
+                pill.setOnClickListener {
+                    if (isSelected) {
+                        showAddOrEditBookmarkDialog(existing = bm) {
+                            renderConsoleUiStateIfReady()
+                        }
+                    } else {
+                        activateBookmarkAndLoad(bm, closeConsole = true)
+                    }
+                }
+                pill.setOnLongClickListener {
+                    showAddOrEditBookmarkDialog(existing = bm) {
+                        renderConsoleUiStateIfReady()
+                    }
+                    true
+                }
+                containerBookmarkPills.addView(pill)
+            }
+
+            fun makeActionPill(textLabel: String, onClick: () -> Unit): TextView {
+                return TextView(sheetCtx).apply {
+                    text = textLabel
+                    textSize = 12.5f
+                    maxLines = 1
+                    isSingleLine = true
+                    isClickable = true
+                    isFocusable = true
+                    setTextColor(palette.textSecondary)
+                    setPadding(dp(12), dp(7), dp(12), dp(7))
+                    background = palette.roundedCard(
+                        fillColor = palette.surfacePill,
+                        strokeColor = palette.borderSubtle,
+                        strokePx = dp(1),
+                        radiusPx = dpF(18)
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.WRAP_CONTENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        marginEnd = dp(8)
+                    }
+                    setOnClickListener { onClick() }
+                }
+            }
+
+            containerBookmarkPills.addView(
+                makeActionPill("+ 新增") {
+                    showAddOrEditBookmarkDialog(existing = null) {
+                        renderConsoleUiStateIfReady()
+                    }
+                }
+            )
+            if (bookmarks.isNotEmpty()) {
+                containerBookmarkPills.addView(
+                    makeActionPill("管理") {
+                        showBookmarkManagerDialog {
+                            renderConsoleUiStateIfReady()
+                        }
+                    }
+                )
+            }
+        }
+
+        lateinit var renderConsoleUiState: () -> Unit
+        renderConsoleUiState = {
+            val bookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+            val activeBookmark = TavernBookmarkStore.getActiveBookmark(prefs, bookmarks)
+            val currentUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
+            val showFirstBox = isFirstLaunch && bookmarks.isEmpty() && currentUrl.isEmpty()
+
+            layoutFirstLaunchBox.visibility = if (showFirstBox) View.VISIBLE else View.GONE
+            layoutBookmarksSection.visibility = if (showFirstBox) View.GONE else View.VISIBLE
+            btnConsoleRefresh.visibility = if (showFirstBox) View.GONE else View.VISIBLE
+            btnConsoleClose.visibility = if (isFirstLaunch && bookmarks.isEmpty() && currentUrl.isEmpty()) View.GONE else View.VISIBLE
+
+            if (!showFirstBox) {
+                renderBookmarkPills(bookmarks, activeBookmark)
+                val shownUrl = activeBookmark?.url ?: currentUrl
+                val boundAccountSuffix = activeBookmark?.accountUser?.takeIf { it.isNotBlank() }
+                    ?.let { " · 账户:$it" }
+                    .orEmpty()
+                tvCurrentSiteUrl.text = if (shownUrl.isNotEmpty()) {
+                    "$shownUrl$boundAccountSuffix"
+                } else {
+                    "点击上方「+ 新增」添加酒馆地址"
+                }
+            }
+
+            val accCount = loadSavedAccounts().size
+            btnOpenAccountManager.text = if (accCount > 0) "账户 ($accCount) ›" else "账户管理 ›"
+
+            val keepScreen = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
+            styleTileState(
+                tileKeepScreenOn, ivTileScreenOn, tvTileScreenOnTitle, dotTileScreenOn, tvTileScreenOnStatus,
+                enabled = keepScreen,
+                statusText = if (keepScreen) "已开启" else "已关闭"
+            )
+
+            val keepBg = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
+            styleTileState(
+                tileKeepBgAlive, ivTileBgAlive, tvTileBgAliveTitle, dotTileBgAlive, tvTileBgAliveStatus,
+                enabled = keepBg,
+                statusText = if (keepBg) "已开启" else "已关闭"
+            )
+
+            val bgNotify = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+            val notifyMode = getReplyNotifyMode()
+            val notifyVibrate = isReplyVibrateEnabled()
+            val notifyTileStatus = if (!bgNotify) {
+                "已关闭"
+            } else {
+                val base = getNotifyModeShortLabel(notifyMode)
+                if (notifyMode != NOTIFY_MODE_VIBRATE_ONLY && notifyVibrate) "$base · 震动" else base
+            }
+            styleTileState(
+                tileBgReplyNotify, ivTileReplyNotify, tvTileReplyNotifyTitle, dotTileReplyNotify, tvTileReplyNotifyStatus,
+                enabled = bgNotify,
+                statusText = notifyTileStatus
+            )
+
+            val backNav = prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
+            styleTileState(
+                tileBackInPageNav, ivTileBackNav, tvTileBackNavTitle, dotTileBackNav, tvTileBackNavStatus,
+                enabled = backNav,
+                statusText = if (backNav) "已开启" else "已关闭"
+            )
+
+            tvRowNotifySummary.text = if (!bgNotify) {
+                "已关闭（点此开启或配置通知方式与震动）"
+            } else {
+                val modeFull = when (notifyMode) {
+                    NOTIFY_MODE_BANNER_SOUND -> "横幅弹窗 + 提示音"
+                    NOTIFY_MODE_BANNER_SILENT -> "仅横幅弹窗 (静音)"
+                    NOTIFY_MODE_SILENT_STATUS -> "仅通知栏静默图标"
+                    NOTIFY_MODE_VIBRATE_ONLY -> "仅震动提示 (不弹通知)"
+                    else -> "横幅弹窗 + 提示音"
+                }
+                val vibPart = if (notifyMode == NOTIFY_MODE_VIBRATE_ONLY || notifyVibrate) " · 震动开" else " · 震动关"
+                "$modeFull$vibPart"
+            }
+
+            val displayParts = mutableListOf<String>()
+            if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) {
+                displayParts.add("电量 ${prefs.getInt(KEY_BATTERY_SIZE_SP, BATTERY_DEFAULT_SIZE_SP)}sp")
+            }
+            if (prefs.getBoolean(KEY_SHOW_TIME, true)) {
+                displayParts.add("时间 ${prefs.getInt(KEY_TIME_SIZE_SP, TIME_DEFAULT_SIZE_SP)}sp")
+            }
+            displayParts.add(if (prefs.getBoolean(KEY_AVOID_CUTOUT, true)) "挖孔避让" else "全屏延伸")
+            displayParts.add(if (prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)) "外部浏览器" else "内层浮窗")
+            tvRowDisplaySummary.text = displayParts.joinToString(" · ")
+
+            ensureAtLeastOneTriggerEnabled()
+            val triggerParts = mutableListOf<String>()
+            if (prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)) triggerParts.add("小齿轮")
+            if (prefs.getBoolean(KEY_TRIGGER_SHAKE, true)) triggerParts.add("摇一摇")
+            if (prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)) triggerParts.add("三连击")
+            tvRowTriggerSummary.text = triggerParts.joinToString(" · ")
+
+            tvRowUpdateVersion.text = "v${getCurrentAppVersionName()}"
+        }
+
+        // 先填充草稿值并渲染 UI
+        if (!draftLabel.isNullOrEmpty()) {
+            etFirstBookmarkLabel.setText(draftLabel)
+        }
+        etServerUrl.setText(draftUrl ?: DEFAULT_URL_TEMPLATE)
+        etServerUrl.setSelection(etServerUrl.text.length)
+        renderConsoleUiState()
+
+        // 用于子弹窗与胶囊回调
+        var renderUiAction: () -> Unit = {}
+        renderUiAction = {
+            if (!isFinishing && !isDestroyed && createdDialog.isShowing) {
+                renderConsoleUiState()
+            }
+        }
+        refreshConsoleUiCallback = renderUiAction
+
+        // 绑定 2×2 磁贴一键切换
+        tileKeepScreenOn.setOnClickListener {
+            val next = !prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
+            prefs.edit().putBoolean(KEY_KEEP_SCREEN_ON, next).apply()
+            applyKeepScreenOn(next)
+            renderConsoleUiState()
+            val msgRes = if (next) R.string.screen_on_enabled else R.string.screen_on_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
-        // 实时切换强制后台运行开关（拨动滑块立即生效并持久化保存，无需点“保存并连接”）
-        switchKeepBgAlive.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_KEEP_BG_ALIVE, isChecked).apply()
-            applyKeepBackgroundAlive(isChecked, askBatteryOptimization = isChecked)
-            val msgRes = if (isChecked) R.string.bg_alive_enabled else R.string.bg_alive_disabled
+        tileKeepBgAlive.setOnClickListener {
+            val next = !prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
+            prefs.edit().putBoolean(KEY_KEEP_BG_ALIVE, next).apply()
+            applyKeepBackgroundAlive(next, askBatteryOptimization = next)
+            renderConsoleUiState()
+            val msgRes = if (next) R.string.bg_alive_enabled else R.string.bg_alive_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
-        // 实时切换“后台生成完成提醒”总开关 + 通知方式 + 震动开关
-        switchBgReplyNotify.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_BG_REPLY_NOTIFY, isChecked).apply()
-            layoutBgReplyNotifyOptions.visibility = if (isChecked) View.VISIBLE else View.GONE
-            if (isChecked) {
+        tileBgReplyNotify.setOnClickListener {
+            val next = !prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+            prefs.edit().putBoolean(KEY_BG_REPLY_NOTIFY, next).apply()
+            if (next) {
                 ensureReplyNotificationChannels()
-                if (needsPostNotificationPermission()) {
+                if (needsPostNotificationPermission() && getReplyNotifyMode() != NOTIFY_MODE_VIBRATE_ONLY) {
                     requestNotificationPermissionIfNeeded()
                 }
             } else {
                 cancelBackgroundReplyNotification()
             }
-            val msgRes = if (isChecked) R.string.bg_reply_notify_enabled else R.string.bg_reply_notify_disabled
+            renderConsoleUiState()
+            val msgRes = if (next) R.string.bg_reply_notify_enabled else R.string.bg_reply_notify_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
-        spinnerBgReplyNotifyMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(
-                parent: AdapterView<*>?,
-                view: View?,
-                position: Int,
-                id: Long
-            ) {
-                val prevMode = getReplyNotifyMode()
-                if (position == prevMode) return
-                prefs.edit().putInt(KEY_BG_REPLY_NOTIFY_MODE, position).apply()
-                if (position == NOTIFY_MODE_VIBRATE_ONLY) {
-                    prefs.edit().putBoolean(KEY_BG_REPLY_VIBRATE, true).apply()
-                }
-                syncVibrateSwitchWithMode(position)
-                ensureReplyNotificationChannels()
-                if (switchBgReplyNotify.isChecked && position != NOTIFY_MODE_VIBRATE_ONLY) {
-                    requestNotificationPermissionIfNeeded()
-                }
-                if (position == NOTIFY_MODE_VIBRATE_ONLY) {
-                    triggerReplyVibration(isPreview = true)
-                }
-                Toast.makeText(
-                    this@MainActivity,
-                    "提醒方式已切换为：${notifyModeLabels.getOrElse(position) { "" }}",
-                    Toast.LENGTH_SHORT
-                ).show()
+        tileBackInPageNav.setOnClickListener {
+            val next = !prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
+            prefs.edit().putBoolean(KEY_BACK_IN_PAGE_NAV, next).apply()
+            renderConsoleUiState()
+            val msgRes = if (next) R.string.back_in_page_enabled else R.string.back_in_page_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        // 绑定顶部地址 / 账户 / 4个入口行
+        tvCurrentSiteUrl.setOnClickListener {
+            val bookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+            val active = TavernBookmarkStore.getActiveBookmark(prefs, bookmarks)
+            showAddOrEditBookmarkDialog(existing = active) {
+                renderUiAction()
             }
-
-            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+        btnOpenAccountManager.setOnClickListener {
+            showAccountManagerDialog(onAccountsUpdated = {
+                renderUiAction()
+                refreshWebPasswordHelper()
+            })
+        }
+        rowNotifySettings.setOnClickListener {
+            showNotifySettingsDialog { renderUiAction() }
+        }
+        rowDisplaySettings.setOnClickListener {
+            showDisplayAndBrowserDialog { renderUiAction() }
+        }
+        rowTriggerSettings.setOnClickListener {
+            showTriggerSettingsDialog { renderUiAction() }
+        }
+        rowUpdateSettings.setOnClickListener {
+            showUpdateSettingsDialog()
         }
 
-        switchBgReplyVibrate.setOnCheckedChangeListener { _, isChecked ->
-            if (updatingVibrateSwitch) return@setOnCheckedChangeListener
-            if (getReplyNotifyMode() == NOTIFY_MODE_VIBRATE_ONLY && !isChecked) {
-                updatingVibrateSwitch = true
-                switchBgReplyVibrate.isChecked = true
-                updatingVibrateSwitch = false
-                return@setOnCheckedChangeListener
+        // 首次连接按钮逻辑
+        fun submitFirstLaunchUrl() {
+            val normalized = normalizeServerUrl(etServerUrl.text?.toString()?.trim().orEmpty())
+            if (normalized.isEmpty()) {
+                Toast.makeText(this, getString(R.string.url_empty_toast), Toast.LENGTH_SHORT).show()
+                return
             }
-            prefs.edit().putBoolean(KEY_BG_REPLY_VIBRATE, isChecked).apply()
-            ensureReplyNotificationChannels()
-            if (isChecked) {
-                triggerReplyVibration(isPreview = true)
+            val labelInput = etFirstBookmarkLabel.text?.toString()?.trim().orEmpty()
+            TavernBookmarkStore.ensureBookmarkForUrl(prefs, labelInput, normalized)
+            createdDialog.dismiss()
+            if (needsPostNotificationPermission() && !prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)) {
+                prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
+                requestNotificationPermissionIfNeeded()
             }
-            val msgRes = if (isChecked) R.string.bg_reply_vibrate_enabled else R.string.bg_reply_vibrate_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+            loadTavernUrl(normalized)
         }
-
-        // 实时切换“避让顶部挖孔/刘海区”开关（解决右上角挖孔或大 R 角遮挡）
-        switchAvoidCutout.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_AVOID_CUTOUT, isChecked).apply()
-            ViewCompat.requestApplyInsets(rootContainer)
-            val msgRes = if (isChecked) R.string.avoid_cutout_enabled else R.string.avoid_cutout_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        // 实时切换“侧滑/返回键联动页面内返回”开关
-        switchBackInPageNav.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_BACK_IN_PAGE_NAV, isChecked).apply()
-            val msgRes = if (isChecked) R.string.back_in_page_enabled else R.string.back_in_page_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        // 实时切换“在浏览器打开跳转网站”开关（拨动滑块立即生效并持久化保存）
-        switchOpenExternalBrowser.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_OPEN_EXTERNAL_BROWSER, isChecked).apply()
-            val msgRes = if (isChecked) R.string.external_browser_enabled else R.string.external_browser_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        // 实时切换电量百分比显示开关（拨动滑块立即生效并持久化保存）
-        switchShowBattery.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_SHOW_BATTERY, isChecked).apply()
-            layoutBatterySize.visibility = if (isChecked) View.VISIBLE else View.GONE
-            applyBatteryVisibility(isChecked)
-            val msgRes = if (isChecked) R.string.battery_enabled else R.string.battery_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        // 实时调节电量百分比字号大小（拖动进度条立即生效并持久化保存）
-        seekBatterySize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val sizeSp = BATTERY_MIN_SIZE_SP + progress
-                tvBatterySizeValue.text = "字号：${sizeSp}sp"
-                if (fromUser) {
-                    prefs.edit().putInt(KEY_BATTERY_SIZE_SP, sizeSp).apply()
-                    applyBatteryTextSize(sizeSp)
-                }
+        btnFirstLaunchConnect.setOnClickListener { submitFirstLaunchUrl() }
+        etServerUrl.setOnEditorActionListener { _, actionId, _ ->
+            if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                submitFirstLaunchUrl()
+                true
+            } else {
+                false
             }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-
-        // 实时切换时间浮标显示开关
-        switchShowTime.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_SHOW_TIME, isChecked).apply()
-            layoutTimeSize.visibility = if (isChecked) View.VISIBLE else View.GONE
-            applyTimeVisibility(isChecked)
-            val msgRes = if (isChecked) R.string.time_enabled else R.string.time_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
-        // 实时调节时间浮标字号大小
-        seekTimeSize.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                val sizeSp = TIME_MIN_SIZE_SP + progress
-                tvTimeSizeValue.text = "字号：${sizeSp}sp"
-                if (fromUser) {
-                    prefs.edit().putInt(KEY_TIME_SIZE_SP, sizeSp).apply()
-                    applyTimeTextSize(sizeSp)
-                }
-            }
-
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
-        })
-
-        // 实时切换 12/24 小时制（同时刷新顶部大时钟与屏幕时间浮标）
-        switchTime12h.setOnCheckedChangeListener { _, isChecked ->
-            prefs.edit().putBoolean(KEY_TIME_12H_FORMAT, isChecked).apply()
-            updateSettingsClock()
-            updateFloatingTimeText()
+        // 顶部刷新、深浅色切换、关闭按钮
+        btnConsoleRefresh.setOnClickListener {
+            createdDialog.dismiss()
+            webView.reload()
         }
-
-        // 设置呼出方式（小齿轮 / 摇一摇 / 三连击）：可多选，但至少保留一项
-        var revertingTriggerSwitch = false
-        fun rejectIfNoneLeft(switchView: SwitchCompat, isChecked: Boolean): Boolean {
-            if (isChecked) return false
-            val anyOtherChecked =
-                (switchView !== switchShowFloatingBtn && switchShowFloatingBtn.isChecked) ||
-                    (switchView !== switchTriggerShake && switchTriggerShake.isChecked) ||
-                    (switchView !== switchTriggerTripleTap && switchTriggerTripleTap.isChecked)
-            if (!anyOtherChecked) {
-                revertingTriggerSwitch = true
-                switchView.isChecked = true
-                revertingTriggerSwitch = false
-                Toast.makeText(
-                    this,
-                    getString(R.string.trigger_min_one_toast),
-                    Toast.LENGTH_SHORT
-                ).show()
-                return true
-            }
-            return false
+        btnConsoleClose.setOnClickListener {
+            createdDialog.dismiss()
         }
-
-        switchShowFloatingBtn.setOnCheckedChangeListener { _, isChecked ->
-            if (revertingTriggerSwitch) return@setOnCheckedChangeListener
-            if (rejectIfNoneLeft(switchShowFloatingBtn, isChecked)) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, isChecked).apply()
-            applyFloatingButtonVisibility(isChecked)
-        }
-
-        switchTriggerShake.setOnCheckedChangeListener { _, isChecked ->
-            if (revertingTriggerSwitch) return@setOnCheckedChangeListener
-            if (rejectIfNoneLeft(switchTriggerShake, isChecked)) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(KEY_TRIGGER_SHAKE, isChecked).apply()
-            updateShakeSensorRegistration()
-            val msgRes = if (isChecked) R.string.shake_enabled else R.string.shake_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        switchTriggerTripleTap.setOnCheckedChangeListener { _, isChecked ->
-            if (revertingTriggerSwitch) return@setOnCheckedChangeListener
-            if (rejectIfNoneLeft(switchTriggerTripleTap, isChecked)) return@setOnCheckedChangeListener
-            prefs.edit().putBoolean(KEY_TRIGGER_TRIPLE_TAP, isChecked).apply()
-            val msgRes = if (isChecked) R.string.triple_tap_enabled else R.string.triple_tap_disabled
-            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
-        }
-
-        // 使用自定义顶部栏（含标题 + 右上角深浅色切换按钮），不再调用系统默认 setTitle
-        val builder = newThemedAlertDialogBuilder()
-            .setView(dialogView)
-            .setCancelable(!isFirstLaunch)
-            .setPositiveButton(R.string.btn_save_and_load, null)
-
-        if (!isFirstLaunch) {
-            builder.setNeutralButton(R.string.btn_reload) { _, _ ->
-                webView.reload()
-            }
-            builder.setNegativeButton(R.string.btn_cancel, null)
-        }
-
-        val dialog = builder.create()
-
-        // 绑定右上角深浅色切换：点击即时切换深/浅色并原位重建弹窗（绝不刷新酒馆 WebView）；长按恢复跟随系统
         btnToggleTheme.setOnClickListener {
             val nextMode = if (isEffectiveDarkMode()) THEME_LIGHT else THEME_DARK
             prefs.edit().putInt(KEY_THEME_MODE, nextMode).apply()
@@ -3992,155 +4207,756 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 R.string.theme_switch_light_toast
             }
             Toast.makeText(this, getString(toastRes), Toast.LENGTH_SHORT).show()
-            val currentDraft = etServerUrl.text?.toString()
+            val curDraftUrl = etServerUrl.text?.toString()
+            val curDraftLabel = etFirstBookmarkLabel.text?.toString()
             val savedScrollY = scrollSettingsBody.scrollY
             settingsDialog = null
-            dialog.dismiss()
+            createdDialog.dismiss()
             showSettingsDialog(
                 isFirstLaunch = isFirstLaunch,
-                draftUrl = currentDraft,
+                draftUrl = curDraftUrl,
+                draftLabel = curDraftLabel,
                 initialScrollY = savedScrollY
             )
         }
         btnToggleTheme.setOnLongClickListener {
             prefs.edit().putInt(KEY_THEME_MODE, THEME_FOLLOW_SYSTEM).apply()
             Toast.makeText(this, getString(R.string.theme_switch_system_toast), Toast.LENGTH_SHORT).show()
-            val currentDraft = etServerUrl.text?.toString()
+            val curDraftUrl = etServerUrl.text?.toString()
+            val curDraftLabel = etFirstBookmarkLabel.text?.toString()
             val savedScrollY = scrollSettingsBody.scrollY
             settingsDialog = null
-            dialog.dismiss()
+            createdDialog.dismiss()
             showSettingsDialog(
                 isFirstLaunch = isFirstLaunch,
-                draftUrl = currentDraft,
+                draftUrl = curDraftUrl,
+                draftLabel = curDraftLabel,
                 initialScrollY = savedScrollY
             )
             true
         }
 
-        dialog.setOnShowListener {
-            styleDialogButtonsToPreventMisalignment(dialog)
+        createdDialog.setOnShowListener {
+            createdDialog.window?.let { win ->
+                win.setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+                win.decorView.setPadding(0, 0, 0, 0)
+                win.setGravity(Gravity.BOTTOM)
+                win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
+                win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+            }
 
-            // 自适应限制设置列表高度：同时兼顾竖屏、横屏与软键盘弹出，避免底部按钮被挤出屏幕
-            fun updateScrollBodyHeight(imeBottomPx: Int = 0) {
+            fun updateSheetScrollHeight(imeBottomPx: Int = 0) {
                 val contentHeight = scrollSettingsBody.getChildAt(0)?.height ?: 0
                 val screenH = resources.displayMetrics.heightPixels
                 val rootH = rootContainer.height.takeIf { it > 0 } ?: screenH
-                val availWindowH = (minOf(screenH, rootH) - imeBottomPx).coerceAtLeast(dp(220))
-                val maxByWindow = (availWindowH - dp(210)).coerceAtLeast(dp(110))
-                val maxBodyHeight = minOf((screenH * 0.60f).toInt(), maxByWindow)
+                val availWindowH = (minOf(screenH, rootH) - imeBottomPx).coerceAtLeast(dp(200))
+                val maxBodyHeight = minOf((screenH * 0.72f).toInt(), (availWindowH - dp(88)).coerceAtLeast(dp(120)))
                 val targetHeight = if (contentHeight > 0) minOf(contentHeight, maxBodyHeight) else maxBodyHeight
                 if (targetHeight > 0) {
                     val lp = scrollSettingsBody.layoutParams
-                    if (lp.height != targetHeight || (lp is LinearLayout.LayoutParams && lp.weight != 0f)) {
+                    if (lp.height != targetHeight) {
                         lp.height = targetHeight
-                        if (lp is LinearLayout.LayoutParams) {
-                            lp.weight = 0f
-                        }
                         scrollSettingsBody.layoutParams = lp
                     }
                 }
             }
 
-            scrollSettingsBody.post { updateScrollBodyHeight() }
+            scrollSettingsBody.post { updateSheetScrollHeight() }
             ViewCompat.setOnApplyWindowInsetsListener(dialogView) { v, insets ->
                 val imeBottom = if (insets.isVisible(WindowInsetsCompat.Type.ime())) {
                     insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
                 } else {
                     0
                 }
-                v.post { updateScrollBodyHeight(imeBottom) }
+                val navBottom = insets.getInsets(WindowInsetsCompat.Type.navigationBars()).bottom
+                val desiredBottomPad = dp(16) + navBottom
+                if (layoutSettingsRoot.paddingBottom != desiredBottomPad) {
+                    layoutSettingsRoot.setPadding(
+                        layoutSettingsRoot.paddingLeft,
+                        layoutSettingsRoot.paddingTop,
+                        layoutSettingsRoot.paddingRight,
+                        desiredBottomPad
+                    )
+                }
+                v.post { updateSheetScrollHeight(imeBottom) }
                 ViewCompat.onApplyWindowInsets(v, insets)
             }
 
-            // 非首次启动时，不让顶部地址输入框默认抢焦点，彻底杜绝上下滑动时被 ScrollView 强行拉回顶部
-            if (!isFirstLaunch) {
+            if (layoutFirstLaunchBox.visibility != View.VISIBLE) {
                 etServerUrl.clearFocus()
                 layoutSettingsRoot.requestFocus()
             }
             if (initialScrollY > 0) {
                 scrollSettingsBody.post { scrollSettingsBody.scrollTo(0, initialScrollY) }
             }
-
-            val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
-            etServerUrl.setOnEditorActionListener { _, actionId, _ ->
-                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
-                    positiveBtn.performClick()
-                    true
-                } else {
-                    false
-                }
-            }
-
-            positiveBtn.setOnClickListener {
-                val rawInput = etServerUrl.text?.toString()?.trim().orEmpty()
-                val normalized = normalizeServerUrl(rawInput)
-                if (normalized.isEmpty()) {
-                    Toast.makeText(
-                        this,
-                        getString(R.string.url_empty_toast),
-                        Toast.LENGTH_SHORT
-                    ).show()
-                    return@setOnClickListener
-                }
-
-                val chosenBatterySizeSp = BATTERY_MIN_SIZE_SP + seekBatterySize.progress
-                val chosenTimeSizeSp = TIME_MIN_SIZE_SP + seekTimeSize.progress
-                val chosenNotifyMode = spinnerBgReplyNotifyMode.selectedItemPosition
-                    .coerceIn(NOTIFY_MODE_BANNER_SOUND, NOTIFY_MODE_VIBRATE_ONLY)
-                prefs.edit()
-                    .putString(KEY_SERVER_URL, normalized)
-                    .putBoolean(KEY_KEEP_SCREEN_ON, switchKeepScreenOn.isChecked)
-                    .putBoolean(KEY_KEEP_BG_ALIVE, switchKeepBgAlive.isChecked)
-                    .putBoolean(KEY_BG_REPLY_NOTIFY, switchBgReplyNotify.isChecked)
-                    .putInt(KEY_BG_REPLY_NOTIFY_MODE, chosenNotifyMode)
-                    .putBoolean(KEY_BG_REPLY_VIBRATE, switchBgReplyVibrate.isChecked)
-                    .putBoolean(KEY_AVOID_CUTOUT, switchAvoidCutout.isChecked)
-                    .putBoolean(KEY_BACK_IN_PAGE_NAV, switchBackInPageNav.isChecked)
-                    .putBoolean(KEY_OPEN_EXTERNAL_BROWSER, switchOpenExternalBrowser.isChecked)
-                    .putBoolean(KEY_SHOW_FLOATING_BTN, switchShowFloatingBtn.isChecked)
-                    .putBoolean(KEY_TRIGGER_SHAKE, switchTriggerShake.isChecked)
-                    .putBoolean(KEY_TRIGGER_TRIPLE_TAP, switchTriggerTripleTap.isChecked)
-                    .putBoolean(KEY_SHOW_BATTERY, switchShowBattery.isChecked)
-                    .putInt(KEY_BATTERY_SIZE_SP, chosenBatterySizeSp)
-                    .putBoolean(KEY_SHOW_TIME, switchShowTime.isChecked)
-                    .putInt(KEY_TIME_SIZE_SP, chosenTimeSizeSp)
-                    .putBoolean(KEY_TIME_12H_FORMAT, switchTime12h.isChecked)
-                    .putBoolean(KEY_AUTO_CHECK_UPDATE, switchAutoCheckUpdate.isChecked)
-                    .apply()
-
-                applyKeepScreenOn(switchKeepScreenOn.isChecked)
-                applyKeepBackgroundAlive(
-                    switchKeepBgAlive.isChecked,
-                    askBatteryOptimization = switchKeepBgAlive.isChecked
-                )
-                ViewCompat.requestApplyInsets(rootContainer)
-                applyFloatingButtonVisibility(switchShowFloatingBtn.isChecked)
-                updateShakeSensorRegistration()
-                applyBatteryTextSize(chosenBatterySizeSp)
-                applyBatteryVisibility(switchShowBattery.isChecked)
-                applyTimeTextSize(chosenTimeSizeSp)
-                updateFloatingTimeText()
-                applyTimeVisibility(switchShowTime.isChecked)
-                dialog.dismiss()
-                if (isFirstLaunch && needsPostNotificationPermission() &&
-                    !prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)
-                ) {
-                    prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
-                    requestNotificationPermissionIfNeeded()
-                }
-                loadTavernUrl(normalized)
-            }
         }
-        dialog.setOnDismissListener {
-            mainHandler.removeCallbacks(settingsClockRunnable)
-            if (settingsDialog === dialog) {
+        createdDialog.setOnDismissListener {
+            if (settingsDialog === createdDialog) {
                 settingsDialog = null
+                refreshConsoleUiCallback = null
             }
             hideSystemBars()
         }
 
-        settingsDialog = dialog
-        dialog.show()
+        settingsDialog = createdDialog
+        createdDialog.show()
+    }
+
+    /**
+     * 安全刷新控制台视图（若控制台正在显示，先由外层回调同步）
+     */
+    private fun showNotifySettingsDialog(onChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(6))
+        }
+
+        val switchEnable = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.bg_reply_notify)
+            isChecked = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+            textSize = 14f
+        }
+        val tvModeLabel = TextView(themedCtx).apply {
+            text = "\n提醒方式："
+            textSize = 13f
+            setPadding(0, 0, 0, dp(4))
+        }
+        val modeLabels = listOf(
+            "横幅弹窗 + 提示音",
+            "仅横幅弹窗 (静音)",
+            "仅通知栏静默图标",
+            "仅震动提示 (不弹通知)"
+        )
+        val radioGroup = RadioGroup(themedCtx).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val modeButtons = modeLabels.mapIndexed { idx, label ->
+            RadioButton(themedCtx).apply {
+                id = View.generateViewId()
+                text = label
+                textSize = 13.5f
+                tag = idx
+                setPadding(dp(4), dp(6), dp(4), dp(6))
+            }.also { radioGroup.addView(it) }
+        }
+        val curMode = getReplyNotifyMode()
+        radioGroup.check(modeButtons.getOrElse(curMode) { modeButtons[0] }.id)
+
+        val switchVibrate = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.bg_reply_vibrate)
+            textSize = 13.5f
+            setPadding(0, dp(10), 0, 0)
+        }
+        var updatingVibrate = false
+        fun syncVibrateState(mode: Int) {
+            updatingVibrate = true
+            if (mode == NOTIFY_MODE_VIBRATE_ONLY) {
+                switchVibrate.isChecked = true
+                switchVibrate.isEnabled = false
+            } else {
+                switchVibrate.isEnabled = true
+                switchVibrate.isChecked = isReplyVibrateEnabled()
+            }
+            updatingVibrate = false
+        }
+        syncVibrateState(curMode)
+
+        switchEnable.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_BG_REPLY_NOTIFY, isChecked).apply()
+            if (isChecked) {
+                ensureReplyNotificationChannels()
+                if (needsPostNotificationPermission() && getReplyNotifyMode() != NOTIFY_MODE_VIBRATE_ONLY) {
+                    requestNotificationPermissionIfNeeded()
+                }
+            } else {
+                cancelBackgroundReplyNotification()
+            }
+            onChanged()
+        }
+
+        radioGroup.setOnCheckedChangeListener { group, checkedId ->
+            val rb = group.findViewById<RadioButton>(checkedId) ?: return@setOnCheckedChangeListener
+            val pos = (rb.tag as? Int) ?: return@setOnCheckedChangeListener
+            if (pos == getReplyNotifyMode()) return@setOnCheckedChangeListener
+            prefs.edit().putInt(KEY_BG_REPLY_NOTIFY_MODE, pos).apply()
+            if (pos == NOTIFY_MODE_VIBRATE_ONLY) {
+                prefs.edit().putBoolean(KEY_BG_REPLY_VIBRATE, true).apply()
+            }
+            syncVibrateState(pos)
+            ensureReplyNotificationChannels()
+            if (switchEnable.isChecked && pos != NOTIFY_MODE_VIBRATE_ONLY) {
+                requestNotificationPermissionIfNeeded()
+            }
+            if (pos == NOTIFY_MODE_VIBRATE_ONLY) {
+                triggerReplyVibration(isPreview = true)
+            }
+            onChanged()
+        }
+
+        switchVibrate.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingVibrate) return@setOnCheckedChangeListener
+            if (getReplyNotifyMode() == NOTIFY_MODE_VIBRATE_ONLY && !isChecked) {
+                updatingVibrate = true
+                switchVibrate.isChecked = true
+                updatingVibrate = false
+                return@setOnCheckedChangeListener
+            }
+            prefs.edit().putBoolean(KEY_BG_REPLY_VIBRATE, isChecked).apply()
+            ensureReplyNotificationChannels()
+            if (isChecked) {
+                triggerReplyVibration(isPreview = true)
+            }
+            onChanged()
+        }
+
+        container.addView(switchEnable)
+        container.addView(tvModeLabel)
+        container.addView(radioGroup)
+        container.addView(switchVibrate)
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("提醒方式与震动设置")
+            .setView(ScrollView(themedCtx).apply { addView(container) })
+            .setPositiveButton("完成", null)
+            .create()
+        dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
+    private fun showDisplayAndBrowserDialog(onChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(6))
+        }
+
+        val switchCutout = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.avoid_cutout)
+            isChecked = prefs.getBoolean(KEY_AVOID_CUTOUT, true)
+            textSize = 14f
+        }
+        switchCutout.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_AVOID_CUTOUT, isChecked).apply()
+            ViewCompat.requestApplyInsets(rootContainer)
+            onChanged()
+        }
+
+        val switchExtBrowser = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.open_external_in_browser)
+            isChecked = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
+            textSize = 14f
+            setPadding(0, dp(8), 0, 0)
+        }
+        switchExtBrowser.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_OPEN_EXTERNAL_BROWSER, isChecked).apply()
+            onChanged()
+        }
+
+        val curShowBat = prefs.getBoolean(KEY_SHOW_BATTERY, true)
+        val curBatSp = prefs.getInt(KEY_BATTERY_SIZE_SP, BATTERY_DEFAULT_SIZE_SP)
+            .coerceIn(BATTERY_MIN_SIZE_SP, BATTERY_MAX_SIZE_SP)
+        val switchBat = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.show_battery_indicator)
+            isChecked = curShowBat
+            textSize = 14f
+            setPadding(0, dp(10), 0, 0)
+        }
+        val tvBatSize = TextView(themedCtx).apply {
+            text = "电量字号：${curBatSp}sp"
+            textSize = 12.5f
+        }
+        val seekBat = SeekBar(themedCtx).apply {
+            max = BATTERY_MAX_SIZE_SP - BATTERY_MIN_SIZE_SP
+            progress = curBatSp - BATTERY_MIN_SIZE_SP
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+            }
+        }
+        val rowBatSize = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = if (curShowBat) View.VISIBLE else View.GONE
+            setPadding(0, dp(4), 0, 0)
+            addView(tvBatSize)
+            addView(seekBat)
+        }
+        switchBat.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_SHOW_BATTERY, isChecked).apply()
+            rowBatSize.visibility = if (isChecked) View.VISIBLE else View.GONE
+            applyBatteryVisibility(isChecked)
+            onChanged()
+        }
+        seekBat.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val sp = BATTERY_MIN_SIZE_SP + progress
+                tvBatSize.text = "电量字号：${sp}sp"
+                if (fromUser) {
+                    prefs.edit().putInt(KEY_BATTERY_SIZE_SP, sp).apply()
+                    applyBatteryTextSize(sp)
+                    onChanged()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+
+        val curShowTime = prefs.getBoolean(KEY_SHOW_TIME, true)
+        val curTimeSp = prefs.getInt(KEY_TIME_SIZE_SP, TIME_DEFAULT_SIZE_SP)
+            .coerceIn(TIME_MIN_SIZE_SP, TIME_MAX_SIZE_SP)
+        val switchTime = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.show_time_indicator)
+            isChecked = curShowTime
+            textSize = 14f
+            setPadding(0, dp(10), 0, 0)
+        }
+        val tvTimeSize = TextView(themedCtx).apply {
+            text = "时间字号：${curTimeSp}sp"
+            textSize = 12.5f
+        }
+        val seekTime = SeekBar(themedCtx).apply {
+            max = TIME_MAX_SIZE_SP - TIME_MIN_SIZE_SP
+            progress = curTimeSp - TIME_MIN_SIZE_SP
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                marginStart = dp(8)
+            }
+        }
+        val rowTimeSize = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            visibility = if (curShowTime) View.VISIBLE else View.GONE
+            setPadding(0, dp(4), 0, 0)
+            addView(tvTimeSize)
+            addView(seekTime)
+        }
+        val switch12h = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.time_12h_format)
+            isChecked = prefs.getBoolean(KEY_TIME_12H_FORMAT, false)
+            textSize = 13.5f
+            setPadding(0, dp(8), 0, 0)
+        }
+        switchTime.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_SHOW_TIME, isChecked).apply()
+            rowTimeSize.visibility = if (isChecked) View.VISIBLE else View.GONE
+            applyTimeVisibility(isChecked)
+            onChanged()
+        }
+        seekTime.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                val sp = TIME_MIN_SIZE_SP + progress
+                tvTimeSize.text = "时间字号：${sp}sp"
+                if (fromUser) {
+                    prefs.edit().putInt(KEY_TIME_SIZE_SP, sp).apply()
+                    applyTimeTextSize(sp)
+                    onChanged()
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {}
+        })
+        switch12h.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_TIME_12H_FORMAT, isChecked).apply()
+            updateFloatingTimeText()
+            onChanged()
+        }
+
+        container.addView(switchCutout)
+        container.addView(switchExtBrowser)
+        container.addView(switchBat)
+        container.addView(rowBatSize)
+        container.addView(switchTime)
+        container.addView(rowTimeSize)
+        container.addView(switch12h)
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("浮标显示与浏览行为")
+            .setView(ScrollView(themedCtx).apply { addView(container) })
+            .setPositiveButton("完成", null)
+            .create()
+        dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
+    private fun showTriggerSettingsDialog(onChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        ensureAtLeastOneTriggerEnabled()
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(6))
+        }
+
+        val swBtn = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.show_floating_btn)
+            isChecked = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
+            textSize = 14f
+        }
+        val swShake = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.trigger_shake)
+            isChecked = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
+            textSize = 14f
+            setPadding(0, dp(8), 0, 0)
+        }
+        val swTriple = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.trigger_triple_tap)
+            isChecked = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
+            textSize = 14f
+            setPadding(0, dp(8), 0, 0)
+        }
+
+        var reverting = false
+        fun rejectIfNoneLeft(sv: SwitchCompat, checked: Boolean): Boolean {
+            if (checked) return false
+            val anyOther = (sv !== swBtn && swBtn.isChecked) ||
+                (sv !== swShake && swShake.isChecked) ||
+                (sv !== swTriple && swTriple.isChecked)
+            if (!anyOther) {
+                reverting = true
+                sv.isChecked = true
+                reverting = false
+                Toast.makeText(this, getString(R.string.trigger_min_one_toast), Toast.LENGTH_SHORT).show()
+                return true
+            }
+            return false
+        }
+
+        swBtn.setOnCheckedChangeListener { _, isChecked ->
+            if (reverting || rejectIfNoneLeft(swBtn, isChecked)) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, isChecked).apply()
+            applyFloatingButtonVisibility(isChecked)
+            onChanged()
+        }
+        swShake.setOnCheckedChangeListener { _, isChecked ->
+            if (reverting || rejectIfNoneLeft(swShake, isChecked)) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_TRIGGER_SHAKE, isChecked).apply()
+            updateShakeSensorRegistration()
+            onChanged()
+        }
+        swTriple.setOnCheckedChangeListener { _, isChecked ->
+            if (reverting || rejectIfNoneLeft(swTriple, isChecked)) return@setOnCheckedChangeListener
+            prefs.edit().putBoolean(KEY_TRIGGER_TRIPLE_TAP, isChecked).apply()
+            onChanged()
+        }
+
+        container.addView(swBtn)
+        container.addView(swShake)
+        container.addView(swTriple)
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("呼出方式设置（至少保留一项）")
+            .setView(container)
+            .setPositiveButton("完成", null)
+            .create()
+        dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
+    private fun showUpdateSettingsDialog() {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(6))
+        }
+        val tvVer = TextView(themedCtx).apply {
+            text = "当前版本：v${getCurrentAppVersionName()}"
+            textSize = 14f
+            setPadding(0, 0, 0, dp(8))
+        }
+        val swAuto = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.auto_check_update)
+            isChecked = prefs.getBoolean(KEY_AUTO_CHECK_UPDATE, false)
+            textSize = 14f
+        }
+        swAuto.setOnCheckedChangeListener { _, isChecked ->
+            prefs.edit().putBoolean(KEY_AUTO_CHECK_UPDATE, isChecked).apply()
+        }
+        container.addView(tvVer)
+        container.addView(swAuto)
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("版本与更新")
+            .setView(container)
+            .setPositiveButton(R.string.btn_check_update) { _, _ ->
+                checkForUpdates(isManual = true)
+            }
+            .setNeutralButton(R.string.btn_open_repo) { _, _ ->
+                settingsDialog?.dismiss()
+                openExternalOrOverlayUrl(GITHUB_REPO_URL)
+            }
+            .setNegativeButton("关闭", null)
+            .create()
+        dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
+    private fun showBookmarkManagerDialog(onBookmarksChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeBookmarkManagerDialog?.dismiss()
+        val themedCtx = getThemedDialogContext()
+        val bookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+        val activeId = TavernBookmarkStore.getActiveBookmark(prefs, bookmarks)?.id
+
+        val root = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(12), dp(20), dp(8))
+        }
+
+        val tvHint = TextView(themedCtx).apply {
+            text = if (bookmarks.isEmpty()) {
+                "当前还没有保存的酒馆地址。\n点击下方「+ 新增地址」即可添加自定义站点标签。"
+            } else {
+                "点击站点名称立即切换连接；也可编辑标签、地址或删除（共 ${bookmarks.size} 个）："
+            }
+            textSize = 13f
+            setPadding(0, 0, 0, dp(10))
+        }
+        root.addView(tvHint)
+
+        var managerDialog: AlertDialog? = null
+        var reopeningInternally = false
+
+        for (bm in bookmarks) {
+            val isCurrent = bm.id == activeId
+            val row = LinearLayout(themedCtx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                isBaselineAligned = false
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(4), dp(8), dp(4), dp(8))
+            }
+            val tvInfo = TextView(themedCtx).apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                val titlePrefix = if (isCurrent) "● " else "   "
+                val accNote = if (bm.accountUser.isNotBlank()) " · 账户:${bm.accountUser}" else ""
+                text = "$titlePrefix${TavernBookmarkStore.displayLabel(bm)}\n    ${bm.url}$accNote"
+                textSize = 13.5f
+                setOnClickListener {
+                    managerDialog?.dismiss()
+                    onBookmarksChanged()
+                    activateBookmarkAndLoad(bm, closeConsole = true)
+                }
+            }
+            val btnEdit = Button(themedCtx).apply {
+                text = "编辑"
+                textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setOnClickListener {
+                    reopeningInternally = true
+                    managerDialog?.dismiss()
+                    showAddOrEditBookmarkDialog(existing = bm) {
+                        onBookmarksChanged()
+                        showBookmarkManagerDialog(onBookmarksChanged)
+                    }
+                }
+            }
+            val btnDel = Button(themedCtx).apply {
+                text = "删除"
+                textSize = 12f
+                minWidth = 0
+                minimumWidth = 0
+                setPadding(dp(10), dp(4), dp(10), dp(4))
+                setOnClickListener {
+                    val nextActive = TavernBookmarkStore.deleteBookmark(prefs, bm.id)
+                    if (nextActive == null) {
+                        prefs.edit().remove(KEY_SERVER_URL).apply()
+                    }
+                    Toast.makeText(
+                        this@MainActivity,
+                        "已删除：${TavernBookmarkStore.displayLabel(bm)}",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                    reopeningInternally = true
+                    managerDialog?.dismiss()
+                    onBookmarksChanged()
+                    showBookmarkManagerDialog(onBookmarksChanged)
+                }
+            }
+            row.addView(tvInfo)
+            row.addView(btnEdit)
+            row.addView(btnDel)
+            root.addView(row)
+        }
+
+        val createdDialog = newThemedAlertDialogBuilder()
+            .setTitle("自定义酒馆书签")
+            .setView(ScrollView(themedCtx).apply { addView(root) })
+            .setPositiveButton("+ 新增地址") { _, _ ->
+                reopeningInternally = true
+                showAddOrEditBookmarkDialog(existing = null) {
+                    onBookmarksChanged()
+                    showBookmarkManagerDialog(onBookmarksChanged)
+                }
+            }
+            .setNegativeButton("完成", null)
+            .create()
+        managerDialog = createdDialog
+
+        createdDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(createdDialog) }
+        createdDialog.setOnDismissListener {
+            if (activeBookmarkManagerDialog === createdDialog) {
+                activeBookmarkManagerDialog = null
+            }
+            if (!reopeningInternally && !isActivityDestroying && !isFinishing && !isDestroyed) {
+                onBookmarksChanged()
+            }
+        }
+        activeBookmarkManagerDialog = createdDialog
+        createdDialog.show()
+    }
+
+    private fun showAddOrEditBookmarkDialog(
+        existing: TavernBookmark?,
+        onSaved: () -> Unit
+    ) {
+        if (isFinishing || isDestroyed) return
+        activeAddEditBookmarkDialog?.dismiss()
+        val themedCtx = getThemedDialogContext()
+        val container = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(4))
+        }
+
+        val etLabel = EditText(themedCtx).apply {
+            hint = "自定义标签（可留空，如：主用 / 节点1）"
+            inputType = InputType.TYPE_CLASS_TEXT
+            setSingleLine()
+            setText(existing?.label.orEmpty())
+        }
+        val etUrl = EditText(themedCtx).apply {
+            hint = getString(R.string.url_hint)
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine()
+            setText(existing?.url.orEmpty())
+        }
+
+        val accounts = loadSavedAccounts()
+        val accSpinner = AppCompatSpinner(themedCtx)
+        val accountOptions = mutableListOf("不单独绑定（使用默认账户）")
+        accounts.forEach { accountOptions.add("绑定账户：${it.username}") }
+        accSpinner.adapter = ArrayAdapter(
+            themedCtx,
+            android.R.layout.simple_spinner_dropdown_item,
+            accountOptions
+        )
+        val initialAccIdx = if (existing != null && existing.accountUser.isNotBlank()) {
+            val found = accounts.indexOfFirst { it.username.equals(existing.accountUser, ignoreCase = true) }
+            if (found >= 0) found + 1 else 0
+        } else {
+            0
+        }
+        accSpinner.setSelection(initialAccIdx)
+
+        val cbConnectNow = CheckBox(themedCtx).apply {
+            text = "保存后立即切换到此地址连接"
+            isChecked = existing == null
+            textSize = 13.5f
+            setPadding(0, dp(8), 0, 0)
+        }
+
+        container.addView(etLabel)
+        container.addView(etUrl)
+        if (accounts.isNotEmpty()) {
+            val tvAccLabel = TextView(themedCtx).apply {
+                text = "\n关联账户（可选）："
+                textSize = 12.5f
+                setPadding(0, 0, 0, dp(4))
+            }
+            container.addView(tvAccLabel)
+            container.addView(accSpinner)
+        }
+        container.addView(cbConnectNow)
+
+        val builder = newThemedAlertDialogBuilder()
+            .setTitle(if (existing == null) "新增酒馆书签" else "编辑酒馆书签")
+            .setView(container)
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+        if (existing != null) {
+            builder.setNeutralButton("删除") { _, _ ->
+                val nextActive = TavernBookmarkStore.deleteBookmark(prefs, existing.id)
+                if (nextActive == null) {
+                    prefs.edit().remove(KEY_SERVER_URL).apply()
+                }
+                Toast.makeText(this, "已删除书签", Toast.LENGTH_SHORT).show()
+                onSaved()
+            }
+        }
+
+        val addEditDialog = builder.create()
+        addEditDialog.setOnShowListener {
+            styleDialogButtonsToPreventMisalignment(addEditDialog)
+            addEditDialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
+                val normalized = normalizeServerUrl(etUrl.text?.toString()?.trim().orEmpty())
+                if (normalized.isEmpty()) {
+                    Toast.makeText(this, getString(R.string.url_empty_toast), Toast.LENGTH_SHORT).show()
+                    return@setOnClickListener
+                }
+                val newLabel = etLabel.text?.toString()?.trim().orEmpty()
+                val selPos = accSpinner.selectedItemPosition
+                val boundUser = if (selPos in 1..accounts.size) accounts[selPos - 1].username else ""
+                val connectNow = cbConnectNow.isChecked
+                val savedItem = TavernBookmarkStore.upsertBookmark(
+                    prefs = prefs,
+                    existingId = existing?.id,
+                    label = newLabel,
+                    normalizedUrl = normalized,
+                    accountUser = boundUser,
+                    setAsActive = connectNow || (existing != null &&
+                        TavernBookmarkStore.getActiveBookmark(prefs, TavernBookmarkStore.loadBookmarks(prefs))?.id == existing.id)
+                )
+                addEditDialog.dismiss()
+                if (connectNow) {
+                    activateBookmarkAndLoad(savedItem, closeConsole = true)
+                } else {
+                    Toast.makeText(
+                        this,
+                        "已保存「${TavernBookmarkStore.displayLabel(savedItem)}」",
+                        Toast.LENGTH_SHORT
+                    ).show()
+                }
+            }
+        }
+        addEditDialog.setOnDismissListener {
+            if (activeAddEditBookmarkDialog === addEditDialog) {
+                activeAddEditBookmarkDialog = null
+            }
+            if (!isActivityDestroying && !isFinishing && !isDestroyed) {
+                onSaved()
+            }
+        }
+        activeAddEditBookmarkDialog = addEditDialog
+        addEditDialog.show()
+    }
+
+    /**
+     * 安全触发当前正在显示的控制台刷新
+     */
+    private fun renderConsoleUiStateIfReady() {
+        refreshConsoleUiCallback?.invoke()
     }
 
     /**
@@ -4154,9 +4970,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.3.4" } ?: "1.3.4"
+            info.versionName?.trim()?.ifEmpty { "1.0" } ?: "1.0"
         } catch (_: Exception) {
-            "1.3.4"
+            "1.0"
         }
     }
 
@@ -5420,6 +6236,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         pendingSslQueue.clear()
 
         settingsDialog?.dismiss()
+        activeSubConsoleDialog?.dismiss()
+        activeBookmarkManagerDialog?.dismiss()
+        activeAddEditBookmarkDialog?.dismiss()
         updateProgressDialog?.dismiss()
         activeHttpAuthDialog?.dismiss()
         activeAccountManagerDialog?.dismiss()

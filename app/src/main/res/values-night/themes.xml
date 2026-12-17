@@ -2,25 +2,25 @@
 <resources xmlns:tools="http://schemas.android.com/tools">
     <!-- 系统深色模式下的原生弹窗（供 WebView <select> 等系统弹窗匹配深底亮字） -->
     <style name="Theme.SillyTavernViewer.SystemAlertDialog" parent="android:Theme.Material.Dialog.Alert">
-        <item name="android:colorBackground">#23202B</item>
-        <item name="android:colorBackgroundFloating">#23202B</item>
-        <item name="android:textColorPrimary">#F2EFF7</item>
-        <item name="android:textColorSecondary">#C2BCD0</item>
-        <item name="android:textColorAlertDialogListItem">#F2EFF7</item>
-        <item name="android:colorAccent">#D4A359</item>
+        <item name="android:colorBackground">#1B1E22</item>
+        <item name="android:colorBackgroundFloating">#1B1E22</item>
+        <item name="android:textColorPrimary">#E5E9EF</item>
+        <item name="android:textColorSecondary">#8D96A3</item>
+        <item name="android:textColorAlertDialogListItem">#E5E9EF</item>
+        <item name="android:colorAccent">#7E9BB0</item>
         <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
     </style>
 
     <!-- 系统深色模式下的 AppCompat 弹窗默认兜底样式 -->
     <style name="Theme.SillyTavernViewer.SystemDialog" parent="Theme.AppCompat.Dialog.Alert">
-        <item name="colorAccent">#D4A359</item>
-        <item name="colorControlActivated">#D4A359</item>
-        <item name="android:colorBackground">#23202B</item>
-        <item name="android:colorBackgroundFloating">#23202B</item>
-        <item name="android:textColorPrimary">#F2EFF7</item>
-        <item name="android:textColorSecondary">#C2BCD0</item>
-        <item name="android:textColorAlertDialogListItem">#F2EFF7</item>
-        <item name="textColorAlertDialogListItem">#F2EFF7</item>
+        <item name="colorAccent">#7E9BB0</item>
+        <item name="colorControlActivated">#7E9BB0</item>
+        <item name="android:colorBackground">#1B1E22</item>
+        <item name="android:colorBackgroundFloating">#1B1E22</item>
+        <item name="android:textColorPrimary">#E5E9EF</item>
+        <item name="android:textColorSecondary">#8D96A3</item>
+        <item name="android:textColorAlertDialogListItem">#E5E9EF</item>
+        <item name="textColorAlertDialogListItem">#E5E9EF</item>
         <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
     </style>
 </resources>

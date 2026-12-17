@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">SillyTavern</string>
-    <string name="settings_title">酒馆连接与显示设置</string>
+    <string name="app_name">豆包</string>
+    <string name="settings_title">控制台</string>
     <string name="url_hint">例如 http://192.168.1.100:8000</string>
     <string name="keep_screen_on">保持屏幕常亮</string>
     <string name="keep_background_alive">强制后台运行</string>
