@@ -199,6 +199,46 @@
                 android:text="@string/bg_reply_notify"
                 android:textSize="14sp" />
 
+            <LinearLayout
+                android:id="@+id/layoutBgReplyNotifyOptions"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="2dp"
+                android:orientation="vertical"
+                android:paddingStart="12dp"
+                android:paddingEnd="0dp">
+
+                <LinearLayout
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:baselineAligned="false"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <TextView
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:text="@string/bg_reply_notify_mode_label"
+                        android:textSize="12.5sp" />
+
+                    <Spinner
+                        android:id="@+id/spinnerBgReplyNotifyMode"
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="8dp"
+                        android:layout_weight="1"
+                        android:minHeight="36dp" />
+                </LinearLayout>
+
+                <androidx.appcompat.widget.SwitchCompat
+                    android:id="@+id/switchBgReplyVibrate"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:layout_marginTop="2dp"
+                    android:text="@string/bg_reply_vibrate"
+                    android:textSize="13sp" />
+            </LinearLayout>
+
             <androidx.appcompat.widget.SwitchCompat
                 android:id="@+id/switchAvoidCutout"
                 android:layout_width="match_parent"

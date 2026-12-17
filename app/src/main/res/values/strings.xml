@@ -8,6 +8,10 @@
     <string name="bg_reply_notify">后台生成完成提醒</string>
     <string name="bg_reply_notify_enabled">已开启后台生成完成提醒（切后台回复完后通知）</string>
     <string name="bg_reply_notify_disabled">已关闭后台生成完成提醒</string>
+    <string name="bg_reply_notify_mode_label">提醒方式</string>
+    <string name="bg_reply_vibrate">生成完成时震动提醒</string>
+    <string name="bg_reply_vibrate_enabled">已开启回复完成震动提醒</string>
+    <string name="bg_reply_vibrate_disabled">已关闭回复完成震动提醒</string>
     <string name="back_in_page_nav">侧滑/返回键联动页面内返回</string>
     <string name="open_external_in_browser">在浏览器打开跳转网站</string>
     <string name="close_overlay">关闭并返回酒馆</string>

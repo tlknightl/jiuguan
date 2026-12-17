@@ -20,6 +20,8 @@ import android.hardware.Sensor
 import android.hardware.SensorEvent
 import android.hardware.SensorEventListener
 import android.hardware.SensorManager
+import android.media.AudioAttributes
+import android.media.RingtoneManager
 import android.net.Uri
 import android.net.http.SslError
 import android.os.BatteryManager
@@ -30,6 +32,9 @@ import android.os.Handler
 import android.os.Looper
 import android.os.PowerManager
 import android.os.SystemClock
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.provider.MediaStore
 import android.provider.Settings
 import android.text.InputType
@@ -45,6 +50,7 @@ import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
 import android.view.WindowManager
+import android.view.inputmethod.EditorInfo
 import android.webkit.CookieManager
 import android.webkit.DownloadListener
 import android.webkit.HttpAuthHandler
@@ -93,8 +99,11 @@ import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
 import java.util.Calendar
+import java.util.Collections
 import java.util.Date
 import java.util.Locale
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.hypot
 import kotlin.math.sqrt
@@ -107,6 +116,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_KEEP_SCREEN_ON = "keep_screen_on"
         private const val KEY_KEEP_BG_ALIVE = "keep_bg_alive"
         private const val KEY_BG_REPLY_NOTIFY = "bg_reply_notify"
+        private const val KEY_BG_REPLY_NOTIFY_MODE = "bg_reply_notify_mode"
+        private const val KEY_BG_REPLY_VIBRATE = "bg_reply_vibrate"
         private const val KEY_ASKED_NOTIF_PERM = "asked_notif_perm"
         private const val KEY_AVOID_CUTOUT = "avoid_cutout"
         private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
@@ -118,9 +129,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val THEME_LIGHT = 1
         private const val THEME_DARK = 2
 
-        // 切后台 AI 回复完成提醒通知通道与 ID
-        private const val REPLY_NOTIFY_CHANNEL_ID = "st_ai_reply_notify"
+        // 切后台 AI 回复完成提醒通知方式与独立通道（Android 8+ 渠道一旦创建即锁定声音/震动，因此按组合分通道确保开关即时生效）
+        private const val NOTIFY_MODE_BANNER_SOUND = 0
+        private const val NOTIFY_MODE_BANNER_SILENT = 1
+        private const val NOTIFY_MODE_STATUS_BAR = 2
+        private const val NOTIFY_MODE_VIBRATE_ONLY = 3
+        private const val CHANNEL_REPLY_SOUND_VIB = "st_ai_reply_v2_sound_vib"
+        private const val CHANNEL_REPLY_SOUND_NOVIB = "st_ai_reply_v2_sound_novib"
+        private const val CHANNEL_REPLY_BANNER_VIB = "st_ai_reply_v2_banner_vib"
+        private const val CHANNEL_REPLY_BANNER_NOVIB = "st_ai_reply_v2_banner_novib"
+        private const val CHANNEL_REPLY_STATUS = "st_ai_reply_v2_status"
         private const val REPLY_NOTIFICATION_ID = 1002
+        private val REPLY_VIBRATE_PATTERN = longArrayOf(0L, 180L, 100L, 180L)
 
         // 设置面板呼出方式（三者可多选，但至少保留一项）+ 小齿轮可拖动位置记忆
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
@@ -163,6 +183,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val GITHUB_API_RELEASES_LIST = "https://api.github.com/repos/tlknightl/jiuguan/releases?per_page=30"
         private const val KEY_AUTO_CHECK_UPDATE = "auto_check_update"
         private const val KEY_IGNORED_UPDATE_VERSION = "ignored_update_version"
+        private const val KEY_PENDING_INSTALL_APK_PATH = "pending_install_apk_path"
+        private const val KEY_PENDING_INSTALL_APK_TIME = "pending_install_apk_time"
 
         private const val DEFAULT_URL_TEMPLATE = "http://192.168.1.100:8000"
         private const val EXIT_CONFIRM_INTERVAL_MS = 2000L
@@ -182,6 +204,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isActivityResumed = false
+    private var isActivityDestroying = false
 
     // 侧滑/三键返回抑制顶部状态栏弹出相关状态
     private var lastTopEdgeTouchTime = 0L
@@ -220,6 +243,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var overlayContainer: FrameLayout
     private lateinit var overlayWebView: WebView
     private lateinit var btnCloseOverlay: TextView
+    private var overlayShouldClearHistoryOnBlank = false
 
     // 文件选择器回调（用于导入 PNG 角色卡、JSON 世界书/预设/正则/聊天记录等）
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
@@ -233,6 +257,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var lastShakeTime: Long = 0L
     private var settingsDialog: AlertDialog? = null
 
+    // 弹窗生命周期追踪（防止 Activity 销毁泄漏或重复堆叠）
+    private var activeHttpAuthDialog: AlertDialog? = null
+    private var activeAccountManagerDialog: AlertDialog? = null
+    private var activeAddEditAccountDialog: AlertDialog? = null
+    private var activeUpdateAvailableDialog: AlertDialog? = null
+    private var activeUpdateErrorDialog: AlertDialog? = null
+    private var activeSslDialog: AlertDialog? = null
+
     // 版本更新检测与安装状态
     @Volatile
     private var isCheckingUpdate = false
@@ -245,10 +277,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
-        if (!granted && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+        if (!granted && needsPostNotificationPermission()) {
             Toast.makeText(
                 this,
-                "未授予通知权限，切后台时将无法弹出回复提醒（可在系统应用设置中开启）",
+                "未授予通知权限，当前通知方式将无法弹出提醒（可在系统设置开启，或改用“仅震动提示”）",
+                Toast.LENGTH_LONG
+            ).show()
+        }
+    }
+
+    private var pendingStorageDownloadAction: (() -> Unit)? = null
+    private val storagePermissionLauncher = registerForActivityResult(
+        ActivityResultContracts.RequestPermission()
+    ) { granted ->
+        val action = pendingStorageDownloadAction
+        pendingStorageDownloadAction = null
+        if (granted) {
+            action?.invoke()
+        } else {
+            Toast.makeText(
+                this,
+                "未授予存储写入权限，无法保存到系统下载目录",
                 Toast.LENGTH_LONG
             ).show()
         }
@@ -267,15 +316,36 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val apkSizeBytes: Long
     )
 
-    // 最近一次触发 <a download="xxx"> 的文件名缓存（辅助 blob: URL 还原真实文件名）
+    // 最近一次触发 <a download="xxx"> 的文件名缓存（辅助 blob: URL 还原真实文件名，带超时过期避免串用）
     @Volatile
     private var lastClickedDownloadFilename: String? = null
+    @Volatile
+    private var lastClickedDownloadFilenameAt: Long = 0L
 
-    // 云酒馆 HTTP 基础认证（basicAuthMode）凭据缓存，键为「主机|realm」
-    private val authCache = mutableMapOf<String, Pair<String, String>>()
+    // 本次会话随机生成的桥接令牌（防止同页面第三方脚本或跨站 iframe 冒用账户桥接）
+    private val accountBridgeToken: String = UUID.randomUUID().toString()
 
-    // 记录同一 host|realm 上次自动尝试登录的时间戳，用于检测密码错误避免无限死循环
-    private val lastHttpAuthAutoAttempt = mutableMapOf<String, Long>()
+    // 云酒馆 HTTP 基础认证（basicAuthMode）凭据缓存与验证状态
+    private val authCache = ConcurrentHashMap<String, Pair<String, String>>()
+    private val authAutoTriedKeys = Collections.synchronizedSet(mutableSetOf<String>())
+    private val awaitingAuthVerification = ConcurrentHashMap<String, Triple<String, String, Boolean>>()
+
+    private data class PendingHttpAuth(
+        val handler: HttpAuthHandler,
+        val host: String,
+        val realm: String
+    )
+    private val pendingHttpAuthQueue = mutableListOf<PendingHttpAuth>()
+
+    // 已由用户确认继续访问的自签证书主机集合（用于引导下载回退走 WebView 通道）
+    private val acceptedSelfSignedHosts = Collections.synchronizedSet(mutableSetOf<String>())
+    private data class PendingSslRequest(
+        val handler: SslErrorHandler,
+        val host: String
+    )
+    private val pendingSslQueue = mutableListOf<PendingSslRequest>()
+    @Volatile
+    private var renderingOfflineErrorPage = false
 
     /**
      * 多账户数据模型（保存在本地 SharedPreferences JSON 数组中）
@@ -355,10 +425,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         applyKeepBackgroundAlive(keepBgAlive, askBatteryOptimization = false)
 
         // 2.6 初始化“后台生成完成提醒”通知通道，并在首次需要时申请 Android 13+ 通知权限
-        ensureReplyNotificationChannel()
-        if (prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true) && !prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)) {
+        ensureReplyNotificationChannels()
+        val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
+        if (savedUrl.isNotEmpty() && needsPostNotificationPermission() &&
+            !prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)
+        ) {
             prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
             requestNotificationPermissionIfNeeded()
+        }
+
+        // 恢复因授权“允许安装未知应用”导致系统重启进程前缓存的待装 APK 路径
+        val savedPendingApkPath = prefs.getString(KEY_PENDING_INSTALL_APK_PATH, null)
+        val savedPendingApkTime = prefs.getLong(KEY_PENDING_INSTALL_APK_TIME, 0L)
+        if (!savedPendingApkPath.isNullOrBlank() &&
+            (System.currentTimeMillis() - savedPendingApkTime) in 0L..900_000L
+        ) {
+            val f = File(savedPendingApkPath)
+            if (f.exists() && f.length() > 0L) {
+                pendingInstallApkFile = f
+            } else {
+                clearPendingInstallApkRecord()
+            }
+        } else if (!savedPendingApkPath.isNullOrBlank()) {
+            clearPendingInstallApkRecord()
         }
 
         // 3. 初始化可自由拖动的小齿轮快捷按钮（默认右上角安全区，支持短按打开设置、长按刷新、拖动挪位）
@@ -380,7 +469,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         setupBackPressInterceptor()
 
         // 7. 检查本地持久化保存的酒馆地址：首次打开弹出输入框，已保存则直接加载（支持本机 127.0.0.1/localhost、局域网 IP 及云酒馆地址）
-        val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
         if (savedUrl.isEmpty()) {
             showSettingsDialog(isFirstLaunch = true)
         } else {
@@ -1174,7 +1262,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 suppressSystemBarsAfterBack()
 
                 if (isOverlayShowing()) {
-                    if (overlayWebView.canGoBack()) {
+                    val history = overlayWebView.copyBackForwardList()
+                    val prevUrl = if (history.currentIndex > 0) {
+                        history.getItemAtIndex(history.currentIndex - 1)?.url
+                    } else {
+                        null
+                    }
+                    if (overlayWebView.canGoBack() && prevUrl != "about:blank") {
                         overlayWebView.goBack()
                     } else {
                         closeOverlayPage()
@@ -1331,6 +1425,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 关键在于【不触碰酒馆这个 WebView】，所以关掉浮层回来时酒馆页面还是原样、不会刷新。
      */
     private fun showOverlayPage(url: String) {
+        overlayShouldClearHistoryOnBlank = false
         overlayContainer.visibility = View.VISIBLE
         overlayContainer.bringToFront()
         overlayWebView.loadUrl(url)
@@ -1339,13 +1434,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun closeOverlayPage() {
         if (!isOverlayShowing()) return
         overlayContainer.visibility = View.GONE
+        overlayShouldClearHistoryOnBlank = true
         try {
             overlayWebView.stopLoading()
             overlayWebView.loadUrl("about:blank")
-            overlayWebView.clearHistory()
         } catch (_: Exception) {
         }
         hideSystemBars()
+        ensureFirstLaunchSettingsIfNeeded()
+    }
+
+    private fun scheduleTempWebViewCleanup(tempWebView: WebView, destroyedFlag: AtomicBoolean) {
+        mainHandler.postDelayed({
+            if (destroyedFlag.compareAndSet(false, true)) {
+                try {
+                    tempWebView.stopLoading()
+                    tempWebView.destroy()
+                } catch (_: Exception) {
+                }
+            }
+        }, 5000L)
     }
 
     /**
@@ -1381,6 +1489,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 openInSystemBrowser(uri)
                 return true
             }
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+                super.onPageFinished(view, url)
+                if (url == "about:blank" && overlayShouldClearHistoryOnBlank) {
+                    overlayShouldClearHistoryOnBlank = false
+                    view?.clearHistory()
+                }
+            }
         }
 
         overlayWebView.webChromeClient = object : WebChromeClient() {
@@ -1393,25 +1509,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ): Boolean {
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val tempWebView = WebView(this@MainActivity)
+                val destroyed = AtomicBoolean(false)
                 tempWebView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         tempView: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
                         request?.url?.let { overlayWebView.loadUrl(it.toString()) }
-                        tempView?.destroy()
+                        if (destroyed.compareAndSet(false, true)) {
+                            tempView?.destroy()
+                        }
                         return true
                     }
                 }
+                scheduleTempWebViewCleanup(tempWebView, destroyed)
                 transport.webView = tempWebView
                 resultMsg.sendToTarget()
                 return true
             }
         }
+
+        overlayWebView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+            handleWebViewDownload(url, userAgent, contentDisposition, mimetype)
+        }
     }
 
     /**
-     * 判断某个链接是否属于当前配置的酒馆服务器（同域名/IP + 同端口）
+     * 判断某个链接是否属于当前配置的酒馆服务器（同域名/IP + 同端口，并兼容 http 80 自动跳转 https 443）
      */
     private fun isSameHostAsTavern(targetUri: Uri): Boolean {
         val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
@@ -1428,7 +1552,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val tavernPort = if (tavernUri.port != -1) tavernUri.port else defaultPortForScheme(tavernUri.scheme)
         val targetPort = if (targetUri.port != -1) targetUri.port else defaultPortForScheme(targetUri.scheme)
-        return tavernPort == targetPort
+        if (tavernPort == targetPort) return true
+
+        // 仅填写域名（默认补全 http:// -> 80）后若服务端自动 301/302 升级到 https://（443），仍视为同一酒馆主机
+        if (tavernUri.port == -1 &&
+            tavernUri.scheme.equals("http", ignoreCase = true) &&
+            targetUri.scheme.equals("https", ignoreCase = true) &&
+            targetPort == 443
+        ) {
+            return true
+        }
+        return false
     }
 
     private fun defaultPortForScheme(scheme: String?): Int {
@@ -1460,6 +1594,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             webView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
             window.decorView.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
+            // 关键：禁止系统在切后台/息屏时降级 WebView 渲染进程优先级，防止流式生成与 JS 被挂起
+            webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
         }
 
         webView.settings.apply {
@@ -1528,10 +1664,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
             override fun onPageFinished(view: WebView?, url: String?) {
                 super.onPageFinished(view, url)
+                if (renderingOfflineErrorPage) {
+                    renderingOfflineErrorPage = false
+                    return
+                }
                 CookieManager.getInstance().flush()
-                injectDownloadHelperScript()
-                injectPasswordHelperScript()
-                injectReplyNotifyScript()
+                val parsedUri = url?.let { runCatching { Uri.parse(it) }.getOrNull() }
+                val scheme = parsedUri?.scheme?.lowercase(Locale.ROOT).orEmpty()
+                if (scheme == "http" || scheme == "https") {
+                    authAutoTriedKeys.clear()
+                    commitVerifiedHttpAuthAccounts()
+                    injectDownloadHelperScript()
+                    if (isSameHostAsTavern(parsedUri!!)) {
+                        injectPasswordHelperScript()
+                        injectReplyNotifyScript()
+                    }
+                }
             }
 
             override fun onReceivedError(
@@ -1542,15 +1690,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 super.onReceivedError(view, request, error)
                 // 当主框架连接失败（例如电脑端酒馆尚未启动或局域网 IP 变动）时，友好提示并支持一键修改地址
                 if (request?.isForMainFrame == true) {
-                    val failingUrl = request.url?.toString().orEmpty()
                     val desc = error?.description?.toString() ?: "无法连接到酒馆服务器"
+                    if (desc.contains("ERR_ABORTED", ignoreCase = true)) return
+                    val failingUrl = request.url?.toString().orEmpty()
                     renderOfflineErrorPage(failingUrl, desc)
                 }
             }
 
             /**
              * 云酒馆 / 开了 basicAuthMode 的酒馆会返回 401 要求 HTTP 基础认证。
-             * 支持多账户选择、记住账号密码与自动登录（若刚自动尝试过仍返回 401 说明密码变动，自动降级为弹窗）。
+             * 支持多账户选择、认证成功后再持久化、并发请求去重队列，以及慢响应下的防死循环降级。
              */
             override fun onReceivedHttpAuthRequest(
                 view: WebView?,
@@ -1559,23 +1708,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 realm: String
             ) {
                 val key = "$host|$realm"
-                val now = SystemClock.elapsedRealtime()
-                val lastAttempt = lastHttpAuthAutoAttempt[key] ?: 0L
-                val recentlyFailed = (now - lastAttempt) < 3500L
-
-                if (!recentlyFailed) {
+                if (key !in authAutoTriedKeys) {
                     val cached = authCache[key]
                     if (cached != null) {
-                        lastHttpAuthAutoAttempt[key] = now
+                        authAutoTriedKeys.add(key)
                         handler.proceed(cached.first, cached.second)
                         return
                     }
-                    // 检查是否开启了默认账户自动登录
                     val autoLogin = prefs.getBoolean(KEY_AUTO_LOGIN_HTTP_AUTH, true)
                     val defaultAccount = getDefaultSavedAccount()
                     if (autoLogin && defaultAccount != null) {
-                        lastHttpAuthAutoAttempt[key] = now
+                        authAutoTriedKeys.add(key)
                         authCache[key] = defaultAccount.username to defaultAccount.password
+                        @Suppress("DEPRECATION")
                         webView.setHttpAuthUsernamePassword(
                             host,
                             realm,
@@ -1587,34 +1732,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 } else {
                     authCache.remove(key)
+                    awaitingAuthVerification.remove(key)
                 }
 
-                showHttpAuthDialog(handler, host, realm) { user, pass ->
-                    lastHttpAuthAutoAttempt[key] = SystemClock.elapsedRealtime()
-                    authCache[key] = user to pass
-                    webView.setHttpAuthUsernamePassword(host, realm, user, pass)
+                if (isFinishing || isDestroyed) {
+                    handler.cancel()
+                    return
                 }
+
+                enqueueOrShowHttpAuthDialog(handler, host, realm, key in authAutoTriedKeys)
             }
 
             /**
              * 自建云酒馆常用自签证书，证书无效时 WebView 会直接白屏。
-             * 这里明确告知风险，由用户自己决定是否继续访问。
+             * 这里明确告知风险，由用户自己决定是否继续访问，并对并发请求做弹窗去重与生命周期保护。
              */
             override fun onReceivedSslError(
                 view: WebView?,
                 handler: SslErrorHandler,
                 error: SslError?
             ) {
-                newThemedAlertDialogBuilder()
-                    .setTitle("证书不受信任")
-                    .setMessage(
-                        "该地址的 HTTPS 证书无效或已过期，常见于自建服务器未配置正式证书。\n\n" +
-                            "继续访问会降低连接安全性（可能被中间人窃听）。确定要继续吗？"
-                    )
-                    .setCancelable(false)
-                    .setPositiveButton("继续访问") { _, _ -> handler.proceed() }
-                    .setNegativeButton("取消") { _, _ -> handler.cancel() }
-                    .show()
+                if (isFinishing || isDestroyed) {
+                    handler.cancel()
+                    return
+                }
+                val errorHost = error?.url?.let {
+                    runCatching { Uri.parse(it).host?.lowercase(Locale.ROOT) }.getOrNull()
+                }.orEmpty()
+                if (errorHost.isNotEmpty() && errorHost in acceptedSelfSignedHosts) {
+                    handler.proceed()
+                    return
+                }
+                enqueueOrShowSslDialog(handler, errorHost)
             }
         }
 
@@ -1629,6 +1778,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 // 处理扩展管理里 target="_blank" 或 window.open 触发的链接（如 GitHub 扩展主页）
                 val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
                 val tempWebView = WebView(this@MainActivity)
+                val destroyed = AtomicBoolean(false)
                 tempWebView.webViewClient = object : WebViewClient() {
                     override fun shouldOverrideUrlLoading(
                         tempView: WebView?,
@@ -1645,10 +1795,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                 else -> showOverlayPage(targetUri.toString())
                             }
                         }
-                        tempView?.destroy()
+                        if (destroyed.compareAndSet(false, true)) {
+                            tempView?.destroy()
+                        }
                         return true
                     }
                 }
+                scheduleTempWebViewCleanup(tempWebView, destroyed)
                 transport.webView = tempWebView
                 resultMsg.sendToTarget()
                 return true
@@ -1720,7 +1873,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     /**
      * 将网页的 accept 属性（可能包含 `.png`, `.json`, `.jsonl`, `.charx` 等扩展名或 MIME 类型）解析为 Android 支持的 MIME 列表。
-     * 注意：部分国产手机系统的文件管理器对 `application/json` 过滤较严，因此若包含 json/jsonl/charx/txt 等格式，保留通配符以确保所有文件可选。
+     * 注意：部分国产手机系统的文件管理器对 `application/json` 过滤较严，且包含系统未注册的自定义扩展名时，必须保留 `*/*` 以确保所有文件可选。
      */
     private fun resolveAcceptMimeTypes(rawTypes: List<String>): List<String> {
         if (rawTypes.isEmpty()) return emptyList()
@@ -1731,7 +1884,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         if (items.isEmpty()) return emptyList()
 
-        // 如果包含 json、jsonl、txt、charx、yaml 等后缀，直接返回 `*/*` 让用户能无障碍选择任何扩展名的预设/世界书/聊天记录
+        // 如果包含 json、jsonl、txt、charx、yaml 等后缀或通配符，直接返回 `*/*`
         val hasCustomOrJsonExt = items.any {
             it.contains("json") || it.contains("txt") || it.contains("charx") ||
                 it.contains("yaml") || it.contains("yml") || it == "*/*"
@@ -1747,9 +1900,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             } else if (item.startsWith(".")) {
                 val ext = item.removePrefix(".")
                 val guessed = MimeTypeMap.getSingleton().getMimeTypeFromExtension(ext)
-                if (!guessed.isNullOrBlank()) {
-                    mimeSet.add(guessed)
+                if (guessed.isNullOrBlank()) {
+                    // 只要含有系统不认识的自定义扩展名（如 .byaf / .card 等），就退回 `*/*` 防止被系统文件管理器屏蔽
+                    return emptyList()
                 }
+                mimeSet.add(guessed)
             }
         }
         return mimeSet.toList()
@@ -1757,14 +1912,58 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     /**
      * 在页面加载完成后注入辅助脚本：
-     * 1. 监听带有 `download` 属性的 `<a>` 标签点击，记录原始文件名（如 `角色名.png` 或 `世界书.json`）。
-     * 2. 当遇到 Android WebView 原生 DownloadManager 无法处理的 `blob:` 协议链接时，在前端将其读取为 Base64 并回传给原生保存到系统 Downloads 目录。
+     * 1. 监听带有 `download` 属性的 `<a>` 点击以及 JS 动态创建后直接调用 `a.click()` 的情况，记录真实文件名。
+     * 2. 对 `blob:` 链接同步在前端发起 `fetch(blobUrl)` 读取为 Base64 并回传原生保存，避免 `URL.revokeObjectURL` 抢先释放导致导出失败。
      */
     private fun injectDownloadHelperScript() {
         val js = """
             (function() {
                 if (window.__stAndroidDownloadHooked) return;
                 window.__stAndroidDownloadHooked = true;
+
+                window.__stFetchBlobToAndroid = function(blobUrl, suggestedName, mimeType) {
+                    try {
+                        fetch(blobUrl)
+                            .then(function(res) { return res.blob(); })
+                            .then(function(blob) {
+                                var reader = new FileReader();
+                                reader.onloadend = function() {
+                                    var base64data = reader.result;
+                                    var finalMime = blob.type || mimeType || 'application/octet-stream';
+                                    if (window.STAndroidDownloader) {
+                                        window.STAndroidDownloader.saveBase64Data(base64data, suggestedName || '', finalMime);
+                                    }
+                                };
+                                reader.readAsDataURL(blob);
+                            })
+                            .catch(function(err) {
+                                if (window.STAndroidDownloader) {
+                                    window.STAndroidDownloader.onBlobError(String(err));
+                                }
+                            });
+                    } catch (err) {
+                        if (window.STAndroidDownloader) {
+                            window.STAndroidDownloader.onBlobError(String(err));
+                        }
+                    }
+                };
+
+                if (!window.__stAnchorClickHooked && window.HTMLAnchorElement) {
+                    window.__stAnchorClickHooked = true;
+                    var origAnchorClick = HTMLAnchorElement.prototype.click;
+                    HTMLAnchorElement.prototype.click = function() {
+                        var dlName = this.getAttribute ? this.getAttribute('download') : '';
+                        var href = this.href || '';
+                        if (dlName && window.STAndroidDownloader) {
+                            window.STAndroidDownloader.recordSuggestedFileName(dlName);
+                        }
+                        if (href.indexOf('blob:') === 0 && window.STAndroidDownloader) {
+                            window.__stFetchBlobToAndroid(href, dlName || '', '');
+                            return;
+                        }
+                        return origAnchorClick.apply(this, arguments);
+                    };
+                }
 
                 document.addEventListener('click', function(e) {
                     var el = e.target;
@@ -1779,29 +1978,43 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                     if (href.indexOf('blob:') === 0 && window.STAndroidDownloader) {
                         e.preventDefault();
-                        window.STAndroidDownloader.downloadBlobUrl(href, dlName || '');
+                        window.__stFetchBlobToAndroid(href, dlName || '', '');
                     }
                 }, true);
-
-                window.__stFetchBlobToAndroid = function(blobUrl, suggestedName, mimeType) {
-                    fetch(blobUrl)
-                        .then(function(res) { return res.blob(); })
-                        .then(function(blob) {
-                            var reader = new FileReader();
-                            reader.onloadend = function() {
-                                var base64data = reader.result;
-                                var finalMime = blob.type || mimeType || 'application/octet-stream';
-                                window.STAndroidDownloader.saveBase64Data(base64data, suggestedName || '', finalMime);
-                            };
-                            reader.readAsDataURL(blob);
-                        })
-                        .catch(function(err) {
-                            window.STAndroidDownloader.onBlobError(String(err));
-                        });
-                };
             })();
         """.trimIndent()
         webView.evaluateJavascript(js, null)
+    }
+
+    private fun consumeFreshSuggestedFileName(): String? {
+        val name = lastClickedDownloadFilename
+        val at = lastClickedDownloadFilenameAt
+        lastClickedDownloadFilename = null
+        lastClickedDownloadFilenameAt = 0L
+        if (name.isNullOrBlank()) return null
+        return if ((SystemClock.elapsedRealtime() - at) <= 4000L) name else null
+    }
+
+    private fun withWriteStoragePermission(action: () -> Unit) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            action()
+            return
+        }
+        val granted = ContextCompat.checkSelfPermission(
+            this,
+            Manifest.permission.WRITE_EXTERNAL_STORAGE
+        ) == PackageManager.PERMISSION_GRANTED
+        if (granted) {
+            action()
+        } else {
+            pendingStorageDownloadAction = action
+            try {
+                storagePermissionLauncher.launch(Manifest.permission.WRITE_EXTERNAL_STORAGE)
+            } catch (_: Exception) {
+                pendingStorageDownloadAction = null
+                Toast.makeText(this, "无法申请存储写入权限", Toast.LENGTH_SHORT).show()
+            }
+        }
     }
 
     /**
@@ -1815,7 +2028,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     ) {
         if (url.isNullOrBlank()) return
 
-        val suggestedName = lastClickedDownloadFilename?.takeIf { it.isNotBlank() }
+        val suggestedName = consumeFreshSuggestedFileName()
             ?: URLUtil.guessFileName(url, contentDisposition, mimeType)
 
         when {
@@ -1850,8 +2063,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun findBasicAuthHeaderForUri(uri: Uri): String? {
+        val host = uri.host?.lowercase(Locale.ROOT).orEmpty()
+        if (host.isEmpty()) return null
+        val cached = authCache.entries.firstOrNull { (k, _) ->
+            k.substringBefore("|").equals(host, ignoreCase = true)
+        }?.value
+        val creds = cached ?: if (isSameHostAsTavern(uri) &&
+            prefs.getBoolean(KEY_AUTO_LOGIN_HTTP_AUTH, true)
+        ) {
+            getDefaultSavedAccount()?.let { it.username to it.password }
+        } else {
+            null
+        } ?: return null
+
+        val token = Base64.encodeToString(
+            "${creds.first}:${creds.second}".toByteArray(Charsets.UTF_8),
+            Base64.NO_WRAP
+        )
+        return "Basic $token"
+    }
+
     /**
-     * 使用系统 DownloadManager 下载 HTTP/HTTPS 文件（自动附带酒馆 Cookie 与 User-Agent）
+     * 使用系统 DownloadManager 下载 HTTP/HTTPS 文件（附带 Cookie、User-Agent 与 BasicAuth 认证头；自签证书主机改走 WebView fetch）
      */
     private fun enqueueSystemHttpDownload(
         url: String,
@@ -1860,46 +2094,59 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         mimeType: String?,
         suggestedName: String
     ) {
-        try {
-            val fileName = sanitizeFileName(
-                suggestedName.ifBlank {
-                    URLUtil.guessFileName(url, contentDisposition, mimeType)
-                },
-                mimeType
-            )
+        val targetUri = Uri.parse(url)
+        val targetHost = targetUri.host?.lowercase(Locale.ROOT).orEmpty()
+        val fileName = sanitizeFileName(
+            suggestedName.ifBlank {
+                URLUtil.guessFileName(url, contentDisposition, mimeType)
+            },
+            mimeType
+        )
 
-            val request = DownloadManager.Request(Uri.parse(url)).apply {
-                setTitle(fileName)
-                setDescription("正在从 SillyTavern 导出文件…")
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setAllowedOverMetered(true)
-                setAllowedOverRoaming(true)
+        // 自签证书 HTTPS 主机无法通过系统 DownloadManager 校验证书，直接走 WebView 内 fetch 保存
+        if (targetHost.isNotEmpty() && targetHost in acceptedSelfSignedHosts) {
+            fetchBlobFromWebView(url, fileName, mimeType.orEmpty())
+            return
+        }
 
-                if (!mimeType.isNullOrBlank()) {
-                    setMimeType(mimeType)
-                }
-                if (!userAgent.isNullOrBlank()) {
-                    addRequestHeader("User-Agent", userAgent)
-                }
-                val cookie = CookieManager.getInstance().getCookie(url)
-                if (!cookie.isNullOrBlank()) {
-                    addRequestHeader("Cookie", cookie)
+        withWriteStoragePermission {
+            try {
+                val request = DownloadManager.Request(targetUri).apply {
+                    setTitle(fileName)
+                    setDescription("正在从 SillyTavern 导出文件…")
+                    setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
+                    setAllowedOverMetered(true)
+                    setAllowedOverRoaming(true)
+
+                    if (!mimeType.isNullOrBlank()) {
+                        setMimeType(mimeType)
+                    }
+                    if (!userAgent.isNullOrBlank()) {
+                        addRequestHeader("User-Agent", userAgent)
+                    }
+                    val cookie = CookieManager.getInstance().getCookie(url)
+                    if (!cookie.isNullOrBlank()) {
+                        addRequestHeader("Cookie", cookie)
+                    }
+                    val basicAuth = findBasicAuthHeaderForUri(targetUri)
+                    if (!basicAuth.isNullOrBlank()) {
+                        addRequestHeader("Authorization", basicAuth)
+                    }
+
+                    setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
                 }
 
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, fileName)
+                val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+                dm.enqueue(request)
+                Toast.makeText(
+                    this,
+                    "已开始导出到系统「下载 (Downloads)」目录: $fileName",
+                    Toast.LENGTH_LONG
+                ).show()
+            } catch (_: Exception) {
+                // 如果系统 DownloadManager 因特定原因失败，回退为前端 fetch 转 Base64 保存
+                fetchBlobFromWebView(url, fileName, mimeType.orEmpty())
             }
-
-            val dm = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
-            dm.enqueue(request)
-            lastClickedDownloadFilename = null
-            Toast.makeText(
-                this,
-                "已开始导出到系统「下载 (Downloads)」目录: $fileName",
-                Toast.LENGTH_LONG
-            ).show()
-        } catch (e: Exception) {
-            // 如果系统 DownloadManager 因特定原因失败，回退为前端 fetch 转 Base64 保存
-            fetchBlobFromWebView(url, suggestedName, mimeType.orEmpty())
         }
     }
 
@@ -1911,54 +2158,56 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         suggestedName: String?,
         fallbackMimeType: String?
     ) {
-        Thread {
-            try {
-                val commaIndex = dataUrl.indexOf(',')
-                if (commaIndex == -1) {
-                    throw IllegalArgumentException("无效的 Data URL 格式")
-                }
+        val resolvedHint = suggestedName?.takeIf { it.isNotBlank() } ?: consumeFreshSuggestedFileName()
+        runOnUiThread {
+            withWriteStoragePermission {
+                Thread {
+                    try {
+                        val commaIndex = dataUrl.indexOf(',')
+                        if (commaIndex == -1) {
+                            throw IllegalArgumentException("无效的 Data URL 格式")
+                        }
 
-                val header = dataUrl.substring(5, commaIndex) // 去掉 "data:"
-                val payload = dataUrl.substring(commaIndex + 1)
-                val headerParts = header.split(";")
-                val detectedMime = headerParts.firstOrNull()?.takeIf { it.contains("/") }
-                    ?: fallbackMimeType?.takeIf { it.isNotBlank() }
-                    ?: "application/octet-stream"
-                val isBase64 = headerParts.any { it.equals("base64", ignoreCase = true) }
+                        val header = dataUrl.substring(5, commaIndex) // 去掉 "data:"
+                        val payload = dataUrl.substring(commaIndex + 1)
+                        val headerParts = header.split(";")
+                        val detectedMime = headerParts.firstOrNull()?.takeIf { it.contains("/") }
+                            ?: fallbackMimeType?.takeIf { it.isNotBlank() }
+                            ?: "application/octet-stream"
+                        val isBase64 = headerParts.any { it.equals("base64", ignoreCase = true) }
 
-                val bytes: ByteArray = if (isBase64) {
-                    Base64.decode(payload, Base64.DEFAULT)
-                } else {
-                    Uri.decode(payload).toByteArray(Charsets.UTF_8)
-                }
+                        val bytes: ByteArray = if (isBase64) {
+                            Base64.decode(payload, Base64.DEFAULT)
+                        } else {
+                            Uri.decode(payload).toByteArray(Charsets.UTF_8)
+                        }
 
-                val finalFileName = sanitizeFileName(
-                    suggestedName?.takeIf { it.isNotBlank() }
-                        ?: lastClickedDownloadFilename?.takeIf { it.isNotBlank() }
-                        ?: buildTimestampFileName(detectedMime),
-                    detectedMime
-                )
-                lastClickedDownloadFilename = null
+                        val finalFileName = sanitizeFileName(
+                            resolvedHint ?: buildTimestampFileName(detectedMime),
+                            detectedMime
+                        )
 
-                writeBytesToPublicDownloads(finalFileName, detectedMime, bytes)
+                        writeBytesToPublicDownloads(finalFileName, detectedMime, bytes)
 
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "已导出到手机下载目录: Download/$finalFileName",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
-            } catch (e: Exception) {
-                runOnUiThread {
-                    Toast.makeText(
-                        this,
-                        "导出文件失败: ${e.localizedMessage}",
-                        Toast.LENGTH_LONG
-                    ).show()
-                }
+                        runOnUiThread {
+                            Toast.makeText(
+                                this,
+                                "已导出到手机下载目录: Download/$finalFileName",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    } catch (e: Exception) {
+                        runOnUiThread {
+                            Toast.makeText(
+                                this,
+                                "导出文件失败: ${e.localizedMessage}",
+                                Toast.LENGTH_LONG
+                            ).show()
+                        }
+                    }
+                }.start()
             }
-        }.start()
+        }
     }
 
     /**
@@ -2021,7 +2270,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun sanitizeFileName(rawName: String, mimeType: String?): String {
         var cleaned = rawName.trim()
             .replace(Regex("[\\\\/:*?\"<>|]"), "_")
-        if (cleaned.isBlank() || cleaned.equals("download.bin", ignoreCase = true)) {
+        if (cleaned.isBlank() ||
+            cleaned.equals("download.bin", ignoreCase = true) ||
+            cleaned.equals("downloadfile.bin", ignoreCase = true)
+        ) {
             cleaned = buildTimestampFileName(mimeType.orEmpty())
         }
         if (!cleaned.contains(".")) {
@@ -2039,6 +2291,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         fun recordSuggestedFileName(name: String?) {
             if (!name.isNullOrBlank()) {
                 lastClickedDownloadFilename = name.trim()
+                lastClickedDownloadFilenameAt = SystemClock.elapsedRealtime()
             }
         }
 
@@ -2047,6 +2300,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (blobUrl.isNullOrBlank()) return
             if (!suggestedName.isNullOrBlank()) {
                 lastClickedDownloadFilename = suggestedName.trim()
+                lastClickedDownloadFilenameAt = SystemClock.elapsedRealtime()
             }
             fetchBlobFromWebView(blobUrl, suggestedName.orEmpty(), "")
         }
@@ -2084,22 +2338,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 供 WebView 内部调用的多账户密码免解锁自动填入与保存桥接类
+     * 供 WebView 内部调用的多账户密码免解锁保存与切换桥接类
+     * 安全加固：不向网页暴露任何读取明文密码的接口，且所有写/管理操作均校验会话私密令牌。
      */
     inner class AccountManagerBridge {
         @JavascriptInterface
-        fun getAccountsJson(): String {
-            return buildAccountStateJsonString()
-        }
-
-        @JavascriptInterface
-        fun saveAccountFromWeb(username: String?, password: String?) {
+        fun saveAccountFromWeb(token: String?, username: String?, password: String?) {
+            if (token != accountBridgeToken) return
             val u = username?.trim().orEmpty()
             val p = password.orEmpty()
             if (p.isEmpty()) return
             val finalUser = u.ifEmpty { "默认用户" }
-            upsertSavedAccount(finalUser, p, setAsDefault = true)
             runOnUiThread {
+                upsertSavedAccount(finalUser, p, setAsDefault = true)
                 Toast.makeText(
                     this@MainActivity,
                     "已保存账户：$finalUser",
@@ -2110,21 +2361,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
 
         @JavascriptInterface
-        fun selectDefaultAccountFromWeb(username: String?) {
+        fun selectDefaultAccountFromWeb(token: String?, username: String?) {
+            if (token != accountBridgeToken) return
             val u = username?.trim().orEmpty()
             if (u.isEmpty()) return
-            prefs.edit().putString(KEY_DEFAULT_ACCOUNT_USER, u).apply()
+            runOnUiThread {
+                prefs.edit().putString(KEY_DEFAULT_ACCOUNT_USER, u).apply()
+                authCache.clear()
+            }
         }
 
         @JavascriptInterface
-        fun setAutoFillFromWeb(enabled: Boolean) {
+        fun setAutoFillFromWeb(token: String?, enabled: Boolean) {
+            if (token != accountBridgeToken) return
             prefs.edit().putBoolean(KEY_AUTO_FILL_ON_LOAD, enabled).apply()
         }
 
         @JavascriptInterface
-        fun openAccountManagerFromWeb() {
+        fun openAccountManagerFromWeb(token: String?) {
+            if (token != accountBridgeToken) return
             runOnUiThread {
-                showAccountManagerDialog(onChanged = {
+                showAccountManagerDialog(onAccountsUpdated = {
                     refreshWebPasswordHelper()
                 })
             }
@@ -2244,9 +2501,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      */
     private fun injectPasswordHelperScript() {
         val initialStateJson = JSONObject.quote(buildAccountStateJsonString())
+        val safeBridgeToken = JSONObject.quote(accountBridgeToken)
         val js = """
             (function() {
+                if (window !== window.top) return;
+                var __stBridgeToken = $safeBridgeToken;
                 window.__stAccountState = JSON.parse($initialStateJson);
+
+                function getParentBlock(el) {
+                    var p = el && el.parentElement;
+                    if (p && p.parentElement) p = p.parentElement;
+                    if (p && p.parentElement) p = p.parentElement;
+                    return p || document.body;
+                }
 
                 function setNativeInputValue(el, val) {
                     if (!el) return;
@@ -2265,7 +2532,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 function findUsernameInputForPassword(pwdInput) {
-                    var container = pwdInput.closest('form') || pwdInput.parentElement?.parentElement?.parentElement || document.body;
+                    var container = pwdInput.closest('form') || getParentBlock(pwdInput);
                     var inputs = Array.from(container.querySelectorAll('input, select'));
                     var pwdIndex = inputs.indexOf(pwdInput);
                     var candidate = null;
@@ -2351,7 +2618,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
 
                     // 若同一表单/容器内存在 2 个及以上可见密码框，通常属于“创建账号/注册/修改密码（密码+确认密码）”，不按登录框处理
-                    var scope = pwdInput.closest('form') || pwdInput.parentElement?.parentElement?.parentElement || document.body;
+                    var scope = pwdInput.closest('form') || getParentBlock(pwdInput);
                     var visiblePwdCount = 0;
                     var allPwds = scope.querySelectorAll('input[type="password"]');
                     for (var j = 0; j < allPwds.length; j++) {
@@ -2508,7 +2775,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         if (acc) {
                             fillAccountToInputs(pwdInput, acc);
                             if (window.STAccountBridge) {
-                                window.STAccountBridge.selectDefaultAccountFromWeb(acc.u);
+                                window.STAccountBridge.selectDefaultAccountFromWeb(__stBridgeToken, acc.u);
                             }
                         }
                     });
@@ -2524,7 +2791,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                     btnManage.addEventListener('click', function() {
                         if (window.STAccountBridge) {
-                            window.STAccountBridge.openAccountManagerFromWeb();
+                            window.STAccountBridge.openAccountManagerFromWeb(__stBridgeToken);
                         }
                     });
 
@@ -2533,7 +2800,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             window.__stAccountState.autoFill = cbAuto.checked;
                         }
                         if (window.STAccountBridge) {
-                            window.STAccountBridge.setAutoFillFromWeb(cbAuto.checked);
+                            window.STAccountBridge.setAutoFillFromWeb(__stBridgeToken, cbAuto.checked);
                         }
                     });
 
@@ -2546,7 +2813,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         var uInput = findUsernameInputForPassword(pwdInput);
                         var uVal = (uInput && uInput.value) ? uInput.value.trim() : '默认用户';
                         if (window.STAccountBridge) {
-                            window.STAccountBridge.saveAccountFromWeb(uVal, pVal);
+                            window.STAccountBridge.saveAccountFromWeb(__stBridgeToken, uVal, pVal);
                         }
                     }
 
@@ -2560,7 +2827,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         }
                     }, true);
 
-                    var scope = form || pwdInput.parentElement?.parentElement?.parentElement || document.body;
+                    var scope = form || getParentBlock(pwdInput);
                     scope.addEventListener('click', function(e) {
                         var t = e.target;
                         while (t && t !== scope) {
@@ -2620,20 +2887,121 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         webView.evaluateJavascript(js, null)
     }
 
+    private fun commitVerifiedHttpAuthAccounts() {
+        if (awaitingAuthVerification.isEmpty()) return
+        val snapshot = awaitingAuthVerification.entries.toList()
+        awaitingAuthVerification.clear()
+        for ((_, info) in snapshot) {
+            val (user, pass, shouldRemember) = info
+            if (shouldRemember && (user.isNotEmpty() || pass.isNotEmpty())) {
+                upsertSavedAccount(user.ifEmpty { "默认用户" }, pass, setAsDefault = true)
+            }
+        }
+    }
+
+    private fun enqueueOrShowHttpAuthDialog(
+        handler: HttpAuthHandler,
+        host: String,
+        realm: String,
+        failedPreviously: Boolean
+    ) {
+        if (activeHttpAuthDialog?.isShowing == true ||
+            activeAccountManagerDialog?.isShowing == true ||
+            activeAddEditAccountDialog?.isShowing == true
+        ) {
+            pendingHttpAuthQueue.add(PendingHttpAuth(handler, host, realm))
+            return
+        }
+        showHttpAuthDialog(handler, host, realm, failedPreviously)
+    }
+
+    private fun processNextPendingHttpAuth() {
+        if (isFinishing || isDestroyed) {
+            pendingHttpAuthQueue.forEach { it.handler.cancel() }
+            pendingHttpAuthQueue.clear()
+            return
+        }
+        while (pendingHttpAuthQueue.isNotEmpty()) {
+            val next = pendingHttpAuthQueue.removeAt(0)
+            val key = "${next.host}|${next.realm}"
+            val cached = authCache[key]
+            if (cached != null) {
+                next.handler.proceed(cached.first, cached.second)
+                continue
+            }
+            showHttpAuthDialog(next.handler, next.host, next.realm, key in authAutoTriedKeys)
+            return
+        }
+    }
+
+    private fun enqueueOrShowSslDialog(handler: SslErrorHandler, errorHost: String) {
+        if (activeSslDialog?.isShowing == true) {
+            pendingSslQueue.add(PendingSslRequest(handler, errorHost))
+            return
+        }
+        val dialog = newThemedAlertDialogBuilder()
+            .setTitle("证书不受信任")
+            .setMessage(
+                "该地址的 HTTPS 证书无效或已过期，常见于自建服务器未配置正式证书。\n\n" +
+                    "继续访问会降低连接安全性（可能被中间人窃听）。确定要继续吗？"
+            )
+            .setCancelable(false)
+            .setPositiveButton("继续访问") { _, _ ->
+                activeSslDialog = null
+                if (errorHost.isNotEmpty()) {
+                    acceptedSelfSignedHosts.add(errorHost)
+                }
+                handler.proceed()
+                val rest = pendingSslQueue.toList()
+                pendingSslQueue.clear()
+                for (item in rest) {
+                    if (item.host == errorHost || errorHost.isEmpty()) {
+                        if (item.host.isNotEmpty()) acceptedSelfSignedHosts.add(item.host)
+                        item.handler.proceed()
+                    } else {
+                        pendingSslQueue.add(item)
+                    }
+                }
+                if (pendingSslQueue.isNotEmpty() && !isFinishing && !isDestroyed) {
+                    val next = pendingSslQueue.removeAt(0)
+                    enqueueOrShowSslDialog(next.handler, next.host)
+                }
+            }
+            .setNegativeButton("取消") { _, _ ->
+                activeSslDialog = null
+                handler.cancel()
+                val rest = pendingSslQueue.toList()
+                pendingSslQueue.clear()
+                rest.forEach { it.handler.cancel() }
+            }
+            .create()
+        dialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(dialog) }
+        dialog.setOnDismissListener {
+            if (activeSslDialog === dialog) activeSslDialog = null
+        }
+        activeSslDialog = dialog
+        dialog.show()
+    }
+
     /**
      * 弹出酒馆账号密码输入框（用于云酒馆 / 开启 basicAuthMode 的公网酒馆）
      * 支持：
      * 1. 顶部下拉框一键选择已保存的多账户并自动填入；
-     * 2. 手动输入时勾选“记住此账号和密码”；
+     * 2. 登录验证通过后再写入多账户列表（避免错密码覆盖正确账户）；
      * 3. 勾选“下次自动使用默认账户登录”；
-     * 4. 直接打开账户管理器增删改账户。
+     * 4. 直接打开账户管理器增删改账户，并在关闭后干净返回同一认证框。
      */
     private fun showHttpAuthDialog(
         handler: HttpAuthHandler,
         host: String,
         realm: String,
-        onCredentials: (String, String) -> Unit
+        failedPreviously: Boolean = false
     ) {
+        if (isFinishing || isDestroyed) {
+            handler.cancel()
+            return
+        }
+        val key = "$host|$realm"
         val themedCtx = getThemedDialogContext()
         val accounts = loadSavedAccounts()
         val defaultAccount = getDefaultSavedAccount()
@@ -2641,6 +3009,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(22), dp(12), dp(22), dp(4))
+        }
+
+        if (failedPreviously) {
+            val tvErr = TextView(themedCtx).apply {
+                text = "账号或密码验证失败，请核对后重新输入"
+                textSize = 12.5f
+                setTextColor(0xFFFF6B6B.toInt())
+                setPadding(0, 0, 0, dp(8))
+            }
+            container.addView(tvErr)
         }
 
         val etUser = EditText(themedCtx).apply {
@@ -2710,7 +3088,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(etPass)
 
         val cbRemember = CheckBox(themedCtx).apply {
-            text = "记住此账号和密码（存到多账户列表）"
+            text = "记住此账号和密码（登录成功后保存）"
             isChecked = true
             textSize = 13f
         }
@@ -2727,33 +3105,88 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .setView(container)
             .setCancelable(false)
             .setPositiveButton("登录") { _, _ ->
+                activeHttpAuthDialog = null
                 val user = etUser.text?.toString()?.trim().orEmpty()
                 val pass = etPass.text?.toString().orEmpty()
                 prefs.edit().putBoolean(KEY_AUTO_LOGIN_HTTP_AUTH, cbAutoLogin.isChecked).apply()
+
+                authAutoTriedKeys.add(key)
+                authCache[key] = user to pass
                 if (cbRemember.isChecked && (user.isNotEmpty() || pass.isNotEmpty())) {
-                    upsertSavedAccount(user.ifEmpty { "默认用户" }, pass, setAsDefault = true)
-                } else if (user.isNotEmpty()) {
-                    prefs.edit().putString(KEY_DEFAULT_ACCOUNT_USER, user).apply()
+                    awaitingAuthVerification[key] = Triple(user, pass, true)
+                } else {
+                    awaitingAuthVerification.remove(key)
+                    if (user.isNotEmpty()) {
+                        prefs.edit().putString(KEY_DEFAULT_ACCOUNT_USER, user).apply()
+                    }
                 }
-                onCredentials(user, pass)
+
+                @Suppress("DEPRECATION")
+                webView.setHttpAuthUsernamePassword(host, realm, user, pass)
                 handler.proceed(user, pass)
+
+                val remaining = mutableListOf<PendingHttpAuth>()
+                for (item in pendingHttpAuthQueue) {
+                    if ("${item.host}|${item.realm}" == key) {
+                        item.handler.proceed(user, pass)
+                    } else {
+                        remaining.add(item)
+                    }
+                }
+                pendingHttpAuthQueue.clear()
+                pendingHttpAuthQueue.addAll(remaining)
+                processNextPendingHttpAuth()
             }
             .setNeutralButton("管理账户") { _, _ ->
-                showAccountManagerDialog(onChanged = {
-                    showHttpAuthDialog(handler, host, realm, onCredentials)
-                })
+                activeHttpAuthDialog = null
+                showAccountManagerDialog(
+                    onAccountsUpdated = null,
+                    onClosed = {
+                        showHttpAuthDialog(handler, host, realm, failedPreviously)
+                    }
+                )
             }
-            .setNegativeButton("取消") { _, _ -> handler.cancel() }
+            .setNegativeButton("取消") { _, _ ->
+                activeHttpAuthDialog = null
+                awaitingAuthVerification.remove(key)
+                authAutoTriedKeys.remove(key)
+                handler.cancel()
+
+                val remaining = mutableListOf<PendingHttpAuth>()
+                for (item in pendingHttpAuthQueue) {
+                    if ("${item.host}|${item.realm}" == key) {
+                        item.handler.cancel()
+                    } else {
+                        remaining.add(item)
+                    }
+                }
+                pendingHttpAuthQueue.clear()
+                pendingHttpAuthQueue.addAll(remaining)
+                processNextPendingHttpAuth()
+            }
             .create()
         authDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(authDialog) }
+        authDialog.setOnDismissListener {
+            if (activeHttpAuthDialog === authDialog) activeHttpAuthDialog = null
+        }
+        activeHttpAuthDialog = authDialog
         authDialog.show()
     }
 
     /**
      * 小齿轮设置里的「多账户管理 / 编辑弹窗」：
-     * 支持查看所有已保存账户、切换默认自动填充账户、新增账户、修改账号密码、删除账户。
+     * 支持查看所有已保存账户（可滚动）、切换默认自动填充账户、新增账户、修改账号密码、删除账户。
+     * 注意区分 onAccountsUpdated（内部刷新）与 onClosed（用户关闭管理窗口），防止递归堆叠弹窗。
      */
-    private fun showAccountManagerDialog(onChanged: (() -> Unit)? = null) {
+    private fun showAccountManagerDialog(
+        onAccountsUpdated: (() -> Unit)? = null,
+        onClosed: (() -> Unit)? = null
+    ) {
+        if (isFinishing || isDestroyed) {
+            onClosed?.invoke()
+            return
+        }
+        activeAccountManagerDialog?.dismiss()
         val themedCtx = getThemedDialogContext()
         val accounts = loadSavedAccounts()
         val defaultUser = getDefaultSavedAccount()?.username.orEmpty()
@@ -2769,7 +3202,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             textSize = 13.5f
             setOnCheckedChangeListener { _, isChecked ->
                 prefs.edit().putBoolean(KEY_AUTO_FILL_ON_LOAD, isChecked).apply()
-                onChanged?.invoke()
+                onAccountsUpdated?.invoke()
             }
         }
         val cbAutoLoginHttp = CheckBox(themedCtx).apply {
@@ -2795,6 +3228,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         root.addView(listTitle)
 
         var managerDialog: AlertDialog? = null
+        var reopeningInternally = false
 
         for (acc in accounts) {
             val isDefault = acc.username.equals(defaultUser, ignoreCase = true)
@@ -2820,9 +3254,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         "已将「${acc.username}」设为默认自动填入账户",
                         Toast.LENGTH_SHORT
                     ).show()
+                    reopeningInternally = true
                     managerDialog?.dismiss()
-                    onChanged?.invoke()
-                    showAccountManagerDialog(onChanged)
+                    onAccountsUpdated?.invoke()
+                    showAccountManagerDialog(onAccountsUpdated, onClosed)
                 }
             }
 
@@ -2833,10 +3268,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 minimumWidth = 0
                 setPadding(dp(10), dp(4), dp(10), dp(4))
                 setOnClickListener {
+                    reopeningInternally = true
                     managerDialog?.dismiss()
                     showAddOrEditAccountDialog(existing = acc) {
-                        onChanged?.invoke()
-                        showAccountManagerDialog(onChanged)
+                        onAccountsUpdated?.invoke()
+                        showAccountManagerDialog(onAccountsUpdated, onClosed)
                     }
                 }
             }
@@ -2854,9 +3290,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         "已删除账户：${acc.username}",
                         Toast.LENGTH_SHORT
                     ).show()
+                    reopeningInternally = true
                     managerDialog?.dismiss()
-                    onChanged?.invoke()
-                    showAccountManagerDialog(onChanged)
+                    onAccountsUpdated?.invoke()
+                    showAccountManagerDialog(onAccountsUpdated, onClosed)
                 }
             }
 
@@ -2866,31 +3303,51 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             root.addView(row)
         }
 
+        val scrollWrapper = ScrollView(themedCtx).apply {
+            addView(root)
+        }
+
         managerDialog = newThemedAlertDialogBuilder()
             .setTitle("多账户管理 (免设备解锁码自动填充)")
-            .setView(root)
+            .setView(scrollWrapper)
             .setPositiveButton("+ 新增账户") { _, _ ->
+                reopeningInternally = true
                 showAddOrEditAccountDialog(existing = null) {
-                    onChanged?.invoke()
-                    showAccountManagerDialog(onChanged)
+                    onAccountsUpdated?.invoke()
+                    showAccountManagerDialog(onAccountsUpdated, onClosed)
                 }
             }
             .setNegativeButton("完成") { _, _ ->
-                onChanged?.invoke()
+                // 由 OnDismissListener 统一收尾调用 onClosed
             }
             .create()
 
         managerDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(managerDialog) }
+        managerDialog.setOnDismissListener {
+            if (activeAccountManagerDialog === managerDialog) {
+                activeAccountManagerDialog = null
+            }
+            if (!reopeningInternally && !isActivityDestroying && !isFinishing && !isDestroyed) {
+                onAccountsUpdated?.invoke()
+                if (onClosed != null) {
+                    onClosed.invoke()
+                } else {
+                    processNextPendingHttpAuth()
+                }
+            }
+        }
+        activeAccountManagerDialog = managerDialog
         managerDialog.show()
     }
 
     /**
-     * 新增或编辑单个账户弹窗
+     * 新增或编辑单个账户弹窗（密码校验失败不自动关闭弹窗；支持返回键安全回到上一级）
      */
     private fun showAddOrEditAccountDialog(
         existing: SavedAccount?,
         onSaved: () -> Unit
     ) {
+        if (isFinishing || isDestroyed) return
         val themedCtx = getThemedDialogContext()
         val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
@@ -2923,27 +3380,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(etPass)
         container.addView(cbSetDefault)
 
-        newThemedAlertDialogBuilder()
+        val addEditDialog = newThemedAlertDialogBuilder()
             .setTitle(if (existing == null) "新增酒馆账户" else "编辑账户：${existing.username}")
             .setView(container)
-            .setPositiveButton("保存") { _, _ ->
+            .setPositiveButton("保存", null)
+            .setNegativeButton("取消", null)
+            .create()
+
+        addEditDialog.setOnShowListener {
+            styleDialogButtonsToPreventMisalignment(addEditDialog)
+            addEditDialog.getButton(AlertDialog.BUTTON_POSITIVE)?.setOnClickListener {
                 val newUser = etUser.text?.toString()?.trim().orEmpty().ifEmpty { "默认用户" }
                 val newPass = etPass.text?.toString().orEmpty()
                 if (newPass.isEmpty()) {
                     Toast.makeText(this, "密码不能为空", Toast.LENGTH_SHORT).show()
-                    return@setPositiveButton
+                    return@setOnClickListener
                 }
                 if (existing != null && !existing.username.equals(newUser, ignoreCase = true)) {
                     deleteSavedAccount(existing.username)
                 }
                 upsertSavedAccount(newUser, newPass, setAsDefault = cbSetDefault.isChecked)
                 Toast.makeText(this, "已保存账户：$newUser", Toast.LENGTH_SHORT).show()
+                addEditDialog.dismiss()
+            }
+        }
+        addEditDialog.setOnDismissListener {
+            if (activeAddEditAccountDialog === addEditDialog) {
+                activeAddEditAccountDialog = null
+            }
+            if (!isActivityDestroying && !isFinishing && !isDestroyed) {
                 onSaved()
             }
-            .setNegativeButton("取消") { _, _ ->
-                onSaved()
-            }
-            .show()
+        }
+        activeAddEditAccountDialog = addEditDialog
+        addEditDialog.show()
     }
 
     private fun dp(value: Int): Int =
@@ -2955,13 +3425,32 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             showSettingsDialog(isFirstLaunch = true)
             return
         }
+        renderingOfflineErrorPage = false
+        authAutoTriedKeys.clear()
         webView.loadUrl(finalUrl)
+    }
+
+    private fun escapeHtml(text: String): String {
+        val sb = StringBuilder(text.length + 16)
+        for (ch in text) {
+            when (ch) {
+                '&' -> sb.append("&amp;")
+                '<' -> sb.append("&lt;")
+                '>' -> sb.append("&gt;")
+                '"' -> sb.append("&quot;")
+                '\'' -> sb.append("&#39;")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
     }
 
     /**
      * 当无法连接到局域网酒馆服务器时展示的内置深色引导页
      */
     private fun renderOfflineErrorPage(failingUrl: String, errorDescription: String) {
+        val safeUrl = escapeHtml(failingUrl)
+        val safeDesc = escapeHtml(errorDescription)
         val html = """
             <!DOCTYPE html>
             <html lang="zh-CN">
@@ -3037,18 +3526,32 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             <body>
                 <div class="card">
                     <h2>未连接到SillyTavern</h2>
-                    <p>当前地址：<span class="code">$failingUrl</span></p>
-                    <p>错误信息：$errorDescription</p>
+                    <p>当前地址：<span class="code">$safeUrl</span></p>
+                    <p>错误信息：$safeDesc</p>
                     <div class="tips">
                         <strong>排查建议：</strong><br/>
                         点击屏幕<strong>右上角半透明小齿轮</strong>（或<strong>摇一摇手机</strong>）修改 IP 与端口。
                     </div>
-                    <a class="btn" href="$failingUrl">重新连接</a>
+                    <a class="btn" href="$safeUrl">重新连接</a>
                 </div>
             </body>
             </html>
         """.trimIndent()
+        renderingOfflineErrorPage = true
         webView.loadDataWithBaseURL(failingUrl, html, "text/html", "UTF-8", failingUrl)
+    }
+
+    private fun ensureFirstLaunchSettingsIfNeeded() {
+        val savedUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
+        if (savedUrl.isEmpty() &&
+            !isFinishing &&
+            !isDestroyed &&
+            !isOverlayShowing() &&
+            settingsDialog?.isShowing != true &&
+            updateProgressDialog?.isShowing != true
+        ) {
+            showSettingsDialog(isFirstLaunch = true)
+        }
     }
 
     /**
@@ -3061,7 +3564,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         draftUrl: String? = null,
         initialScrollY: Int = 0
     ) {
-        if (settingsDialog?.isShowing == true) return
+        if (settingsDialog?.isShowing == true || isFinishing || isDestroyed) return
 
         val themedCtx = getThemedDialogContext()
         val dialogView = LayoutInflater.from(themedCtx).inflate(R.layout.dialog_settings, null)
@@ -3076,6 +3579,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val switchKeepScreenOn = dialogView.findViewById<SwitchCompat>(R.id.switchKeepScreenOn)
         val switchKeepBgAlive = dialogView.findViewById<SwitchCompat>(R.id.switchKeepBgAlive)
         val switchBgReplyNotify = dialogView.findViewById<SwitchCompat>(R.id.switchBgReplyNotify)
+        val layoutBgReplyNotifyOptions = dialogView.findViewById<LinearLayout>(R.id.layoutBgReplyNotifyOptions)
+        val spinnerBgReplyNotifyMode = dialogView.findViewById<Spinner>(R.id.spinnerBgReplyNotifyMode)
+        val switchBgReplyVibrate = dialogView.findViewById<SwitchCompat>(R.id.switchBgReplyVibrate)
         val switchAvoidCutout = dialogView.findViewById<SwitchCompat>(R.id.switchAvoidCutout)
         val switchBackInPageNav = dialogView.findViewById<SwitchCompat>(R.id.switchBackInPageNav)
         val switchOpenExternalBrowser = dialogView.findViewById<SwitchCompat>(R.id.switchOpenExternalBrowser)
@@ -3111,7 +3617,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             checkForUpdates(isManual = true)
         }
         btnOpenRepo.setOnClickListener {
-            settingsDialog?.dismiss()
+            if (!isFirstLaunch || prefs.getString(KEY_SERVER_URL, null)?.isNotBlank() == true) {
+                settingsDialog?.dismiss()
+            }
             openExternalOrOverlayUrl(GITHUB_REPO_URL)
         }
 
@@ -3127,13 +3635,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         updateAccountsSummaryText()
 
         btnManageAccounts.setOnClickListener {
-            showAccountManagerDialog(onChanged = {
+            showAccountManagerDialog(onAccountsUpdated = {
                 updateAccountsSummaryText()
                 refreshWebPasswordHelper()
             })
         }
 
-        val currentUrl = draftUrl?.takeIf { it.isNotBlank() }
+        val currentUrl = draftUrl
             ?: prefs.getString(KEY_SERVER_URL, null)
                 ?.takeIf { it.isNotBlank() }
             ?: DEFAULT_URL_TEMPLATE
@@ -3142,7 +3650,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         switchKeepScreenOn.isChecked = prefs.getBoolean(KEY_KEEP_SCREEN_ON, true)
         switchKeepBgAlive.isChecked = prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)
-        switchBgReplyNotify.isChecked = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+
+        val currentBgNotify = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+        val currentNotifyMode = getReplyNotifyMode()
+        val currentVibrate = isReplyVibrateEnabled()
+        switchBgReplyNotify.isChecked = currentBgNotify
+        layoutBgReplyNotifyOptions.visibility = if (currentBgNotify) View.VISIBLE else View.GONE
+
+        val notifyModeLabels = listOf(
+            "横幅弹窗 + 提示音",
+            "仅横幅弹窗 (静音)",
+            "仅通知栏静默图标",
+            "仅震动提示 (不弹通知)"
+        )
+        spinnerBgReplyNotifyMode.adapter = ArrayAdapter(
+            themedCtx,
+            android.R.layout.simple_spinner_dropdown_item,
+            notifyModeLabels
+        )
+        spinnerBgReplyNotifyMode.setSelection(currentNotifyMode, false)
+
+        var updatingVibrateSwitch = false
+        fun syncVibrateSwitchWithMode(mode: Int) {
+            updatingVibrateSwitch = true
+            if (mode == NOTIFY_MODE_VIBRATE_ONLY) {
+                switchBgReplyVibrate.isChecked = true
+                switchBgReplyVibrate.isEnabled = false
+            } else {
+                switchBgReplyVibrate.isEnabled = true
+                switchBgReplyVibrate.isChecked = isReplyVibrateEnabled()
+            }
+            updatingVibrateSwitch = false
+        }
+        syncVibrateSwitchWithMode(currentNotifyMode)
+
         switchAvoidCutout.isChecked = prefs.getBoolean(KEY_AVOID_CUTOUT, true)
         switchBackInPageNav.isChecked = prefs.getBoolean(KEY_BACK_IN_PAGE_NAV, true)
         switchOpenExternalBrowser.isChecked = prefs.getBoolean(KEY_OPEN_EXTERNAL_BROWSER, true)
@@ -3213,16 +3754,67 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
-        // 实时切换“后台生成完成提醒”开关（切后台后 AI 回复完毕推送系统通知）
+        // 实时切换“后台生成完成提醒”总开关 + 通知方式 + 震动开关
         switchBgReplyNotify.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean(KEY_BG_REPLY_NOTIFY, isChecked).apply()
+            layoutBgReplyNotifyOptions.visibility = if (isChecked) View.VISIBLE else View.GONE
             if (isChecked) {
-                ensureReplyNotificationChannel()
-                requestNotificationPermissionIfNeeded()
+                ensureReplyNotificationChannels()
+                if (needsPostNotificationPermission()) {
+                    requestNotificationPermissionIfNeeded()
+                }
             } else {
                 cancelBackgroundReplyNotification()
             }
             val msgRes = if (isChecked) R.string.bg_reply_notify_enabled else R.string.bg_reply_notify_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        spinnerBgReplyNotifyMode.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(
+                parent: AdapterView<*>?,
+                view: View?,
+                position: Int,
+                id: Long
+            ) {
+                val prevMode = getReplyNotifyMode()
+                if (position == prevMode) return
+                prefs.edit().putInt(KEY_BG_REPLY_NOTIFY_MODE, position).apply()
+                if (position == NOTIFY_MODE_VIBRATE_ONLY) {
+                    prefs.edit().putBoolean(KEY_BG_REPLY_VIBRATE, true).apply()
+                }
+                syncVibrateSwitchWithMode(position)
+                ensureReplyNotificationChannels()
+                if (switchBgReplyNotify.isChecked && position != NOTIFY_MODE_VIBRATE_ONLY) {
+                    requestNotificationPermissionIfNeeded()
+                }
+                if (position == NOTIFY_MODE_VIBRATE_ONLY) {
+                    triggerReplyVibration(isPreview = true)
+                }
+                Toast.makeText(
+                    this@MainActivity,
+                    "提醒方式已切换为：${notifyModeLabels.getOrElse(position) { "" }}",
+                    Toast.LENGTH_SHORT
+                ).show()
+            }
+
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
+        }
+
+        switchBgReplyVibrate.setOnCheckedChangeListener { _, isChecked ->
+            if (updatingVibrateSwitch) return@setOnCheckedChangeListener
+            if (getReplyNotifyMode() == NOTIFY_MODE_VIBRATE_ONLY && !isChecked) {
+                updatingVibrateSwitch = true
+                switchBgReplyVibrate.isChecked = true
+                updatingVibrateSwitch = false
+                return@setOnCheckedChangeListener
+            }
+            prefs.edit().putBoolean(KEY_BG_REPLY_VIBRATE, isChecked).apply()
+            ensureReplyNotificationChannels()
+            if (isChecked) {
+                triggerReplyVibration(isPreview = true)
+            }
+            val msgRes = if (isChecked) R.string.bg_reply_vibrate_enabled else R.string.bg_reply_vibrate_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
@@ -3402,15 +3994,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         dialog.setOnShowListener {
             styleDialogButtonsToPreventMisalignment(dialog)
 
-            // 自适应限制设置列表高度：既不会因为内容过长把弹窗撑出屏幕/压成 0 高，也不会在内容少时留大块空白
-            scrollSettingsBody.post {
+            // 自适应限制设置列表高度：同时兼顾竖屏、横屏与软键盘弹出，避免底部按钮被挤出屏幕
+            fun updateScrollBodyHeight(imeBottomPx: Int = 0) {
                 val contentHeight = scrollSettingsBody.getChildAt(0)?.height ?: 0
-                val screenHeight = resources.displayMetrics.heightPixels
-                val maxBodyHeight = (screenHeight * 0.60f).toInt()
+                val screenH = resources.displayMetrics.heightPixels
+                val rootH = rootContainer.height.takeIf { it > 0 } ?: screenH
+                val availWindowH = (minOf(screenH, rootH) - imeBottomPx).coerceAtLeast(dp(220))
+                val maxByWindow = (availWindowH - dp(210)).coerceAtLeast(dp(110))
+                val maxBodyHeight = minOf((screenH * 0.60f).toInt(), maxByWindow)
                 val targetHeight = if (contentHeight > 0) minOf(contentHeight, maxBodyHeight) else maxBodyHeight
                 if (targetHeight > 0) {
                     val lp = scrollSettingsBody.layoutParams
-                    if (lp.height != targetHeight || lp is LinearLayout.LayoutParams && lp.weight != 0f) {
+                    if (lp.height != targetHeight || (lp is LinearLayout.LayoutParams && lp.weight != 0f)) {
                         lp.height = targetHeight
                         if (lp is LinearLayout.LayoutParams) {
                             lp.weight = 0f
@@ -3418,6 +4013,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         scrollSettingsBody.layoutParams = lp
                     }
                 }
+            }
+
+            scrollSettingsBody.post { updateScrollBodyHeight() }
+            ViewCompat.setOnApplyWindowInsetsListener(dialogView) { v, insets ->
+                val imeBottom = if (insets.isVisible(WindowInsetsCompat.Type.ime())) {
+                    insets.getInsets(WindowInsetsCompat.Type.ime()).bottom
+                } else {
+                    0
+                }
+                v.post { updateScrollBodyHeight(imeBottom) }
+                ViewCompat.onApplyWindowInsets(v, insets)
             }
 
             // 非首次启动时，不让顶部地址输入框默认抢焦点，彻底杜绝上下滑动时被 ScrollView 强行拉回顶部
@@ -3430,6 +4036,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
 
             val positiveBtn = dialog.getButton(AlertDialog.BUTTON_POSITIVE)
+            etServerUrl.setOnEditorActionListener { _, actionId, _ ->
+                if (actionId == EditorInfo.IME_ACTION_GO || actionId == EditorInfo.IME_ACTION_DONE) {
+                    positiveBtn.performClick()
+                    true
+                } else {
+                    false
+                }
+            }
+
             positiveBtn.setOnClickListener {
                 val rawInput = etServerUrl.text?.toString()?.trim().orEmpty()
                 val normalized = normalizeServerUrl(rawInput)
@@ -3444,11 +4059,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                 val chosenBatterySizeSp = BATTERY_MIN_SIZE_SP + seekBatterySize.progress
                 val chosenTimeSizeSp = TIME_MIN_SIZE_SP + seekTimeSize.progress
+                val chosenNotifyMode = spinnerBgReplyNotifyMode.selectedItemPosition
+                    .coerceIn(NOTIFY_MODE_BANNER_SOUND, NOTIFY_MODE_VIBRATE_ONLY)
                 prefs.edit()
                     .putString(KEY_SERVER_URL, normalized)
                     .putBoolean(KEY_KEEP_SCREEN_ON, switchKeepScreenOn.isChecked)
                     .putBoolean(KEY_KEEP_BG_ALIVE, switchKeepBgAlive.isChecked)
                     .putBoolean(KEY_BG_REPLY_NOTIFY, switchBgReplyNotify.isChecked)
+                    .putInt(KEY_BG_REPLY_NOTIFY_MODE, chosenNotifyMode)
+                    .putBoolean(KEY_BG_REPLY_VIBRATE, switchBgReplyVibrate.isChecked)
                     .putBoolean(KEY_AVOID_CUTOUT, switchAvoidCutout.isChecked)
                     .putBoolean(KEY_BACK_IN_PAGE_NAV, switchBackInPageNav.isChecked)
                     .putBoolean(KEY_OPEN_EXTERNAL_BROWSER, switchOpenExternalBrowser.isChecked)
@@ -3477,6 +4096,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 updateFloatingTimeText()
                 applyTimeVisibility(switchShowTime.isChecked)
                 dialog.dismiss()
+                if (isFirstLaunch && needsPostNotificationPermission() &&
+                    !prefs.getBoolean(KEY_ASKED_NOTIF_PERM, false)
+                ) {
+                    prefs.edit().putBoolean(KEY_ASKED_NOTIF_PERM, true).apply()
+                    requestNotificationPermissionIfNeeded()
+                }
                 loadTavernUrl(normalized)
             }
         }
@@ -3522,45 +4147,73 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 语义化版本号比对（如 1.3.0 vs 1.3.1 vs 1.10.0），远端版本严格大于本地版本返回 true
+     * 语义化版本号（保留预发行后缀，确保 1.3.4-beta < 1.3.4 且 beta1 < beta2）
      */
-    private fun isRemoteVersionNewer(localVer: String, remoteVer: String): Boolean {
-        val localParts = parseVersionParts(localVer)
-        val remoteParts = parseVersionParts(remoteVer)
-        val maxLen = maxOf(localParts.size, remoteParts.size)
-        for (i in 0 until maxLen) {
-            val l = localParts.getOrElse(i) { 0 }
-            val r = remoteParts.getOrElse(i) { 0 }
-            if (r > l) return true
-            if (r < l) return false
-        }
-        return false
-    }
+    private data class SemVer(val core: List<Int>, val preRelease: String?)
 
-    private fun parseVersionParts(rawVersion: String): List<Int> {
-        val cleaned = rawVersion.trim()
+    private fun parseSemVer(rawVersion: String): SemVer {
+        val trimmed = rawVersion.trim()
             .removePrefix("v")
             .removePrefix("V")
-            .substringBefore("-")
             .substringBefore("+")
-        if (cleaned.isEmpty()) return listOf(0)
-        return cleaned.split(".").map { seg ->
-            val digits = seg.takeWhile { it.isDigit() }
-            digits.toIntOrNull() ?: 0
+        val dashIdx = trimmed.indexOf('-')
+        val coreStr = if (dashIdx >= 0) trimmed.substring(0, dashIdx) else trimmed
+        val preStr = if (dashIdx >= 0) trimmed.substring(dashIdx + 1).trim().takeIf { it.isNotEmpty() } else null
+        val core = if (coreStr.isEmpty()) {
+            listOf(0)
+        } else {
+            coreStr.split(".").map { seg ->
+                seg.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+            }
         }
+        return SemVer(core, preStr)
     }
 
-    /**
-     * 比较两个版本分段：a > b 返回 1，a < b 返回 -1，相等返回 0
-     */
-    private fun compareVersionParts(a: List<Int>, b: List<Int>): Int {
-        val maxLen = maxOf(a.size, b.size)
+    private fun comparePreRelease(a: String?, b: String?): Int {
+        if (a == null && b == null) return 0
+        if (a == null) return 1 // 正式版严格高于同主版本的预发行版
+        if (b == null) return -1
+        val segA = a.split('.', '-', '_')
+        val segB = b.split('.', '-', '_')
+        val maxLen = maxOf(segA.size, segB.size)
         for (i in 0 until maxLen) {
-            val x = a.getOrElse(i) { 0 }
-            val y = b.getOrElse(i) { 0 }
-            if (x != y) return if (x > y) 1 else -1
+            if (i >= segA.size) return -1
+            if (i >= segB.size) return 1
+            val sa = segA[i]
+            val sb = segB[i]
+            val na = sa.toIntOrNull()
+            val nb = sb.toIntOrNull()
+            if (na != null && nb != null) {
+                if (na != nb) return na.compareTo(nb)
+            } else {
+                // 处理例如 beta1 vs beta2 的字母+数字组合
+                val prefixA = sa.takeWhile { !it.isDigit() }.lowercase(Locale.ROOT)
+                val prefixB = sb.takeWhile { !it.isDigit() }.lowercase(Locale.ROOT)
+                val numA = sa.drop(prefixA.length).toIntOrNull()
+                val numB = sb.drop(prefixB.length).toIntOrNull()
+                if (prefixA == prefixB && numA != null && numB != null) {
+                    if (numA != numB) return numA.compareTo(numB)
+                } else {
+                    val cmp = sa.lowercase(Locale.ROOT).compareTo(sb.lowercase(Locale.ROOT))
+                    if (cmp != 0) return cmp
+                }
+            }
         }
         return 0
+    }
+
+    private fun compareSemVer(a: SemVer, b: SemVer): Int {
+        val maxLen = maxOf(a.core.size, b.core.size)
+        for (i in 0 until maxLen) {
+            val x = a.core.getOrElse(i) { 0 }
+            val y = b.core.getOrElse(i) { 0 }
+            if (x != y) return if (x > y) 1 else -1
+        }
+        return comparePreRelease(a.preRelease, b.preRelease)
+    }
+
+    private fun isRemoteVersionNewer(localVer: String, remoteVer: String): Boolean {
+        return compareSemVer(parseSemVer(remoteVer), parseSemVer(localVer)) > 0
     }
 
     private fun formatFileSize(bytes: Long): String {
@@ -3618,18 +4271,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     isCheckingUpdate = false
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     if (isManual) {
-                        newThemedAlertDialogBuilder()
+                        activeUpdateErrorDialog?.dismiss()
+                        val errDlg = newThemedAlertDialogBuilder()
                             .setTitle("检查更新失败 (GitHub)")
                             .setMessage(
                                 "无法连接到 GitHub 官方接口检查新版本（可能是当前网络环境访问 GitHub 受限）。\n\n" +
                                     "错误信息：${e.localizedMessage ?: "网络连接超时"}"
                             )
                             .setPositiveButton("手动打开仓库 (GitHub)") { _, _ ->
-                                settingsDialog?.dismiss()
+                                if (prefs.getString(KEY_SERVER_URL, null)?.isNotBlank() == true) {
+                                    settingsDialog?.dismiss()
+                                }
                                 openExternalOrOverlayUrl(GITHUB_RELEASES_LATEST_URL)
                             }
                             .setNegativeButton("关闭", null)
-                            .show()
+                            .create()
+                        errDlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(errDlg) }
+                        errDlg.setOnDismissListener {
+                            if (activeUpdateErrorDialog === errDlg) activeUpdateErrorDialog = null
+                        }
+                        activeUpdateErrorDialog = errDlg
+                        errDlg.show()
                     }
                 }
             }
@@ -3695,25 +4357,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // - 列表：能拿到 beta 等预发行版本（但 GitHub 侧存在几分钟的列表缓存延迟）
         // 两边都取回后按版本号取最高者，既不怕列表缓存，也不会漏掉 beta。
         val candidates = mutableListOf<JSONObject>()
+        val errors = mutableListOf<String>()
         runCatching { fetchReleaseJsonObject(GITHUB_API_LATEST_RELEASE) }
-            .getOrNull()?.let { candidates.add(it) }
+            .onSuccess { candidates.add(it) }
+            .onFailure { err -> errors.add("latest: ${err.localizedMessage ?: err.javaClass.simpleName}") }
         runCatching { fetchReleasesJsonArray(GITHUB_API_RELEASES_LIST) }
-            .getOrNull()?.forEach { candidates.add(it) }
+            .onSuccess { list -> list.forEach { candidates.add(it) } }
+            .onFailure { err -> errors.add("releases: ${err.localizedMessage ?: err.javaClass.simpleName}") }
 
         if (candidates.isEmpty()) {
-            throw IllegalStateException("无法从 GitHub 读取发行版信息")
+            throw IllegalStateException(
+                errors.joinToString("; ").ifBlank { "无法从 GitHub 读取发行版信息" }
+            )
         }
 
         var bestRelease: JSONObject? = null
-        var bestParts: List<Int> = listOf(0)
+        var bestSemVer = SemVer(listOf(0), null)
         for (rel in candidates) {
             if (rel.optBoolean("draft", false)) continue
             val tag = rel.optString("tag_name").trim()
             if (tag.isEmpty()) continue
-            val parts = parseVersionParts(tag)
-            if (bestRelease == null || compareVersionParts(parts, bestParts) > 0) {
+            val ver = parseSemVer(tag)
+            if (bestRelease == null || compareSemVer(ver, bestSemVer) > 0) {
                 bestRelease = rel
-                bestParts = parts
+                bestSemVer = ver
             }
         }
         val json = bestRelease ?: throw IllegalStateException("未找到有效发布版本")
@@ -3805,9 +4472,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .setTitle("发现新版本 (GitHub)")
             .setView(scrollWrapper)
 
+        var updateActionTaken = false
         if (!release.apkDownloadUrl.isNullOrBlank()) {
             builder.setPositiveButton("立即下载更新 (GitHub)") { _, _ ->
-                settingsDialog?.dismiss()
+                updateActionTaken = true
+                if (prefs.getString(KEY_SERVER_URL, null)?.isNotBlank() == true) {
+                    settingsDialog?.dismiss()
+                }
                 downloadAndInstallApk(
                     apkUrl = release.apkDownloadUrl,
                     fileName = release.apkFileName ?: "SillyTavernViewer-${release.tagName}.apk",
@@ -3815,24 +4486,34 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 )
             }
             builder.setNeutralButton("前往发布页 (GitHub)") { _, _ ->
-                settingsDialog?.dismiss()
+                updateActionTaken = true
+                if (prefs.getString(KEY_SERVER_URL, null)?.isNotBlank() == true) {
+                    settingsDialog?.dismiss()
+                }
                 openExternalOrOverlayUrl(release.htmlUrl)
             }
         } else {
             builder.setPositiveButton("前往发布页 (GitHub)") { _, _ ->
-                settingsDialog?.dismiss()
+                updateActionTaken = true
+                if (prefs.getString(KEY_SERVER_URL, null)?.isNotBlank() == true) {
+                    settingsDialog?.dismiss()
+                }
                 openExternalOrOverlayUrl(release.htmlUrl)
             }
         }
 
-        builder.setNegativeButton("稍后再说") { _, _ ->
-            if (cbIgnore.isChecked) {
+        builder.setNegativeButton("稍后再说", null)
+
+        activeUpdateAvailableDialog?.dismiss()
+        val updateDialog = builder.create()
+        updateDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(updateDialog) }
+        updateDialog.setOnDismissListener {
+            if (activeUpdateAvailableDialog === updateDialog) activeUpdateAvailableDialog = null
+            if (!updateActionTaken && cbIgnore.isChecked) {
                 prefs.edit().putString(KEY_IGNORED_UPDATE_VERSION, release.tagName).apply()
             }
         }
-
-        val updateDialog = builder.create()
-        updateDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(updateDialog) }
+        activeUpdateAvailableDialog = updateDialog
         updateDialog.show()
     }
 
@@ -3899,6 +4580,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 var currentUrl = apkUrl
                 var redirects = 0
                 while (true) {
+                    if (cancelled.get()) {
+                        throw InterruptedException("用户已取消下载")
+                    }
                     val c = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
                         requestMethod = "GET"
                         connectTimeout = 15000
@@ -3907,6 +4591,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         setRequestProperty("User-Agent", "SillyTavernViewer-Android/${getCurrentAppVersionName()}")
                     }
                     val code = c.responseCode
+                    if (cancelled.get()) {
+                        c.disconnect()
+                        throw InterruptedException("用户已取消下载")
+                    }
                     if (code in listOf(301, 302, 303, 307, 308) && redirects < 6) {
                         val loc = c.getHeaderField("Location")
                         c.disconnect()
@@ -3980,7 +4668,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (!isFinishing && !isDestroyed && progressDialog.isShowing) {
+                        progressDialog.dismiss()
+                    }
                     if (!isFinishing && !isDestroyed) {
                         installDownloadedApk(targetFile)
                     }
@@ -3988,7 +4678,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             } catch (e: Exception) {
                 tempFile.delete()
                 runOnUiThread {
-                    progressDialog.dismiss()
+                    if (!isFinishing && !isDestroyed && progressDialog.isShowing) {
+                        progressDialog.dismiss()
+                    }
                     if (cancelled.get() || isFinishing || isDestroyed) return@runOnUiThread
                     newThemedAlertDialogBuilder()
                         .setTitle("下载更新失败 (GitHub)")
@@ -4011,17 +4703,34 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }.start()
     }
 
+    private fun savePendingInstallApkRecord(apkFile: File) {
+        pendingInstallApkFile = apkFile
+        prefs.edit()
+            .putString(KEY_PENDING_INSTALL_APK_PATH, apkFile.absolutePath)
+            .putLong(KEY_PENDING_INSTALL_APK_TIME, System.currentTimeMillis())
+            .apply()
+    }
+
+    private fun clearPendingInstallApkRecord() {
+        pendingInstallApkFile = null
+        prefs.edit()
+            .remove(KEY_PENDING_INSTALL_APK_PATH)
+            .remove(KEY_PENDING_INSTALL_APK_TIME)
+            .apply()
+    }
+
     /**
      * 拉起安卓系统安装界面安装已下载的 APK（Android 8+ 若尚未开启安装未知应用权限则自动引导授权并在返回后继续安装）
      */
     private fun installDownloadedApk(apkFile: File) {
         if (!apkFile.exists() || apkFile.length() <= 0L) {
+            clearPendingInstallApkRecord()
             Toast.makeText(this, "安装包文件无效，请重试", Toast.LENGTH_SHORT).show()
             return
         }
 
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
-            pendingInstallApkFile = apkFile
+            savePendingInstallApkRecord(apkFile)
             newThemedAlertDialogBuilder()
                 .setTitle("需要允许安装更新")
                 .setMessage("系统要求先开启「允许安装未知应用」权限，授权后返回本软件将自动继续安装新版本。")
@@ -4037,13 +4746,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
                 .setNegativeButton("取消") { _, _ ->
-                    pendingInstallApkFile = null
+                    clearPendingInstallApkRecord()
                 }
                 .show()
             return
         }
 
-        pendingInstallApkFile = null
+        clearPendingInstallApkRecord()
         try {
             val contentUri = FileProvider.getUriForFile(
                 this,
@@ -4065,6 +4774,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun getReplyNotifyMode(): Int {
+        return prefs.getInt(KEY_BG_REPLY_NOTIFY_MODE, NOTIFY_MODE_BANNER_SOUND)
+            .coerceIn(NOTIFY_MODE_BANNER_SOUND, NOTIFY_MODE_VIBRATE_ONLY)
+    }
+
+    private fun isReplyVibrateEnabled(): Boolean {
+        if (getReplyNotifyMode() == NOTIFY_MODE_VIBRATE_ONLY) return true
+        return prefs.getBoolean(KEY_BG_REPLY_VIBRATE, true)
+    }
+
+    private fun needsPostNotificationPermission(): Boolean {
+        return prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true) &&
+            getReplyNotifyMode() != NOTIFY_MODE_VIBRATE_ONLY
+    }
+
     /**
      * 供 WebView 调用的“切后台 AI 回复完成提醒”桥接类
      */
@@ -4083,19 +4807,86 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun ensureReplyNotificationChannel() {
+    private fun resolveChannelIdForMode(mode: Int, vibrate: Boolean): String {
+        return when (mode) {
+            NOTIFY_MODE_BANNER_SOUND -> if (vibrate) CHANNEL_REPLY_SOUND_VIB else CHANNEL_REPLY_SOUND_NOVIB
+            NOTIFY_MODE_BANNER_SILENT -> if (vibrate) CHANNEL_REPLY_BANNER_VIB else CHANNEL_REPLY_BANNER_NOVIB
+            else -> CHANNEL_REPLY_STATUS
+        }
+    }
+
+    private fun ensureReplyNotificationChannels() {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
             val manager = getSystemService(NotificationManager::class.java) ?: return
-            val channel = NotificationChannel(
-                REPLY_NOTIFY_CHANNEL_ID,
-                "AI 回复完成提醒",
-                NotificationManager.IMPORTANCE_HIGH
-            ).apply {
-                description = "切到后台时，酒馆 AI 消息生成完毕后弹出提醒"
-                enableVibration(true)
-                enableLights(true)
+            val defaultSound = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+            val soundAttrs = AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                .build()
+
+            val defs = listOf(
+                Triple(CHANNEL_REPLY_SOUND_VIB, "AI 回复完成 (横幅+提示音+震动)", NotificationManager.IMPORTANCE_HIGH),
+                Triple(CHANNEL_REPLY_SOUND_NOVIB, "AI 回复完成 (横幅+提示音)", NotificationManager.IMPORTANCE_HIGH),
+                Triple(CHANNEL_REPLY_BANNER_VIB, "AI 回复完成 (静音横幅+震动)", NotificationManager.IMPORTANCE_HIGH),
+                Triple(CHANNEL_REPLY_BANNER_NOVIB, "AI 回复完成 (静音横幅)", NotificationManager.IMPORTANCE_HIGH),
+                Triple(CHANNEL_REPLY_STATUS, "AI 回复完成 (状态栏静默)", NotificationManager.IMPORTANCE_LOW)
+            )
+
+            for ((id, name, importance) in defs) {
+                val withSound = id == CHANNEL_REPLY_SOUND_VIB || id == CHANNEL_REPLY_SOUND_NOVIB
+                val withVibrate = id == CHANNEL_REPLY_SOUND_VIB || id == CHANNEL_REPLY_BANNER_VIB
+                val channel = NotificationChannel(id, name, importance).apply {
+                    description = "切到后台时，酒馆 AI 消息生成完毕后的提醒方式"
+                    if (withSound) {
+                        setSound(defaultSound, soundAttrs)
+                    } else {
+                        setSound(null, null)
+                    }
+                    enableVibration(withVibrate)
+                    if (withVibrate) {
+                        vibrationPattern = REPLY_VIBRATE_PATTERN
+                    } else {
+                        vibrationPattern = longArrayOf(0L)
+                    }
+                    enableLights(importance == NotificationManager.IMPORTANCE_HIGH)
+                }
+                manager.createNotificationChannel(channel)
             }
-            manager.createNotificationChannel(channel)
+        }
+    }
+
+    private fun triggerReplyVibration(isPreview: Boolean = false) {
+        try {
+            val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                val vm = getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                vm?.defaultVibrator
+            } else {
+                @Suppress("DEPRECATION")
+                getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+            } ?: return
+
+            if (!vibrator.hasVibrator()) return
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                val effect = if (isPreview) {
+                    VibrationEffect.createOneShot(110L, VibrationEffect.DEFAULT_AMPLITUDE)
+                } else {
+                    VibrationEffect.createWaveform(REPLY_VIBRATE_PATTERN, -1)
+                }
+                val attrs = AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_NOTIFICATION)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+                vibrator.vibrate(effect, attrs)
+            } else {
+                @Suppress("DEPRECATION")
+                if (isPreview) {
+                    vibrator.vibrate(110L)
+                } else {
+                    vibrator.vibrate(REPLY_VIBRATE_PATTERN, -1)
+                }
+            }
+        } catch (_: Exception) {
         }
     }
 
@@ -4115,19 +4906,35 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 弹出隐私友好的 AI 回复完成系统通知（不把聊天正文暴露在锁屏上，点击直接切回酒馆）
+     * 按用户设置的提醒通知方式与震动开关推送后台 AI 回复完成提醒（不把聊天正文暴露在锁屏上，点击直接切回酒馆）
      */
     private fun showBackgroundReplyNotification(characterName: String?) {
+        val mode = getReplyNotifyMode()
+        val vibrate = isReplyVibrateEnabled()
+
+        // 模式 3：仅震动提示，不向通知栏发任何消息（不依赖通知权限）
+        if (mode == NOTIFY_MODE_VIBRATE_ONLY) {
+            triggerReplyVibration(isPreview = false)
+            return
+        }
+
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
             val granted = ContextCompat.checkSelfPermission(
                 this,
                 Manifest.permission.POST_NOTIFICATIONS
             ) == PackageManager.PERMISSION_GRANTED
-            if (!granted) return
+            if (!granted) {
+                // 若未授予通知权限但开启了震动，至少仍通过震动提醒用户
+                if (vibrate) {
+                    triggerReplyVibration(isPreview = false)
+                }
+                return
+            }
         }
 
-        ensureReplyNotificationChannel()
+        ensureReplyNotificationChannels()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
+        val channelId = resolveChannelIdForMode(mode, vibrate)
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
@@ -4146,20 +4953,41 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             "SillyTavern AI 已回复"
         }
 
-        val notification = NotificationCompat.Builder(this, REPLY_NOTIFY_CHANNEL_ID)
+        val builder = NotificationCompat.Builder(this, channelId)
             .setSmallIcon(R.drawable.ic_notify)
             .setContentTitle(title)
             .setContentText("消息已生成完毕，点击返回酒馆查看")
             .setContentIntent(pendingIntent)
             .setAutoCancel(true)
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
-            .setPriority(NotificationCompat.PRIORITY_HIGH)
-            .setDefaults(NotificationCompat.DEFAULT_ALL)
-            .build()
+            .setPriority(
+                if (mode == NOTIFY_MODE_STATUS_BAR) {
+                    NotificationCompat.PRIORITY_LOW
+                } else {
+                    NotificationCompat.PRIORITY_HIGH
+                }
+            )
+
+        if (mode == NOTIFY_MODE_BANNER_SOUND) {
+            builder.setSound(RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION))
+        } else {
+            builder.setSound(null)
+        }
+
+        if (vibrate && mode != NOTIFY_MODE_STATUS_BAR) {
+            builder.setVibrate(REPLY_VIBRATE_PATTERN)
+        } else {
+            builder.setVibrate(longArrayOf(0L))
+        }
 
         try {
-            manager.notify(REPLY_NOTIFICATION_ID, notification)
+            manager.notify(REPLY_NOTIFICATION_ID, builder.build())
         } catch (_: Exception) {
+        }
+
+        // Android 8+ 对 IMPORTANCE_LOW（仅状态栏静默图标）渠道会屏蔽通知震动；若用户开启了震动，则手动补发震动
+        if (vibrate && mode == NOTIFY_MODE_STATUS_BAR) {
+            triggerReplyVibration(isPreview = false)
         }
     }
 
@@ -4172,19 +5000,115 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 注入 SillyTavern 生成状态监听器：
-     * - 监听停止按钮 (#mes_stop) / 生成中状态由「生成中 -> 生成完成」的切换；
-     * - 辅以 #chat 末尾 AI 消息节点监听，兼容非流式极速回复；
-     * - 生成完成后回调 Android 原生侧，若此时 App 处于后台则立即推送系统通知。
+     * 注入后台防冻结渲染垫片 + SillyTavern 生成状态多路监听器：
+     * 1. 解决切后台/息屏后 Chromium 暂停 requestAnimationFrame 导致流式文本卡住、切屏回来才开始渲染的问题；
+     * 2. 同时监听 DOM（#mes_stop / .generating / #chat）与 fetch 生成请求，并在切换聊天时正确重置消息基线；
+     * 3. 生成完毕后回调原生按用户配置的通知方式与震动开关进行提醒。
      */
     private fun injectReplyNotifyScript() {
+        val initBgJs = if (isActivityResumed) "false" else "true"
         val js = """
             (function() {
+                if (typeof window.__stInBackground === 'undefined') {
+                    window.__stInBackground = $initBgJs;
+                }
+
+                // 1. 后台 requestAnimationFrame 保活垫片：防止切后台后流式渲染与状态结束被冻结到切回前台才执行
+                if (!window.__stRafPatched && typeof window.requestAnimationFrame === 'function') {
+                    window.__stRafPatched = true;
+                    var origRaf = window.requestAnimationFrame.bind(window);
+                    var origCancelRaf = (window.cancelAnimationFrame || function() {}).bind(window);
+                    var pendingNativeRaf = {};
+                    var pendingTimerRaf = {};
+                    var migratedNativeTimers = {};
+                    var nextSyntheticId = -1;
+
+                    function isInBgNow() {
+                        return !!(window.__stInBackground || document.hidden);
+                    }
+
+                    function flushPendingNativeRafToTimers() {
+                        var keys = Object.keys(pendingNativeRaf);
+                        for (var i = 0; i < keys.length; i++) {
+                            (function(nativeId) {
+                                var cb = pendingNativeRaf[nativeId];
+                                if (!cb) return;
+                                delete pendingNativeRaf[nativeId];
+                                try { origCancelRaf(nativeId); } catch (e) {}
+                                migratedNativeTimers[nativeId] = setTimeout(function() {
+                                    delete migratedNativeTimers[nativeId];
+                                    try { cb(Date.now()); } catch (err) {}
+                                }, 16);
+                            })(keys[i]);
+                        }
+                    }
+
+                    window.__stEnterBackground = function() {
+                        window.__stInBackground = true;
+                        flushPendingNativeRafToTimers();
+                    };
+
+                    window.__stEnterForeground = function() {
+                        window.__stInBackground = false;
+                    };
+
+                    document.addEventListener('visibilitychange', function() {
+                        if (document.hidden) {
+                            window.__stEnterBackground();
+                        } else {
+                            window.__stEnterForeground();
+                        }
+                    }, true);
+
+                    window.requestAnimationFrame = function(callback) {
+                        if (typeof callback !== 'function') {
+                            return origRaf(callback);
+                        }
+                        if (isInBgNow()) {
+                            var sid = nextSyntheticId--;
+                            pendingTimerRaf[sid] = setTimeout(function() {
+                                delete pendingTimerRaf[sid];
+                                try { callback(Date.now()); } catch (err) {}
+                            }, 16);
+                            return sid;
+                        }
+                        var nativeId = origRaf(function(ts) {
+                            delete pendingNativeRaf[nativeId];
+                            callback(ts);
+                        });
+                        pendingNativeRaf[nativeId] = callback;
+                        return nativeId;
+                    };
+
+                    window.cancelAnimationFrame = function(id) {
+                        if (typeof id === 'number' && id < 0) {
+                            if (pendingTimerRaf[id]) {
+                                clearTimeout(pendingTimerRaf[id]);
+                                delete pendingTimerRaf[id];
+                            }
+                            return;
+                        }
+                        if (pendingNativeRaf[id]) {
+                            delete pendingNativeRaf[id];
+                        }
+                        if (migratedNativeTimers[id]) {
+                            clearTimeout(migratedNativeTimers[id]);
+                            delete migratedNativeTimers[id];
+                        }
+                        try { origCancelRaf(id); } catch (e) {}
+                    };
+
+                    if (isInBgNow()) {
+                        flushPendingNativeRafToTimers();
+                    }
+                }
+
                 if (window.__stReplyNotifyHooked) return;
                 window.__stReplyNotifyHooked = true;
 
                 var bootTime = Date.now();
                 var wasGenerating = false;
+                var activeGenFetches = 0;
                 var settleTimer = null;
                 var pollTimer = null;
                 var lastKnownAiMesId = -1;
@@ -4235,16 +5159,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     };
                 }
 
-                function initBaseline() {
+                function syncBaselineFromDom() {
                     var info = getLastAiMessageInfo();
                     if (info && info.mesId >= 0) {
                         lastKnownAiMesId = info.mesId;
                         lastNotifiedKey = info.mesId + '|' + info.swipeId + '|' + info.textLen;
+                    } else {
+                        lastKnownAiMesId = -1;
+                        lastNotifiedKey = '';
                     }
                 }
 
                 function emitReplyFinishedIfNeeded() {
-                    if (isGeneratingNow()) return;
+                    if (isGeneratingNow() || activeGenFetches > 0) return;
                     var info = getLastAiMessageInfo();
                     if (!info || info.textLen === 0) return;
                     var sig = info.mesId + '|' + info.swipeId + '|' + info.textLen;
@@ -4263,17 +5190,21 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
 
+                function ensurePolling() {
+                    if (!pollTimer) {
+                        pollTimer = setInterval(checkGenerationState, 800);
+                    }
+                }
+
                 function checkGenerationState() {
-                    var generating = isGeneratingNow();
+                    var generating = isGeneratingNow() || activeGenFetches > 0;
                     if (generating) {
                         wasGenerating = true;
                         if (settleTimer) {
                             clearTimeout(settleTimer);
                             settleTimer = null;
                         }
-                        if (!pollTimer) {
-                            pollTimer = setInterval(checkGenerationState, 900);
-                        }
+                        ensurePolling();
                         return;
                     }
 
@@ -4287,28 +5218,72 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     }
                 }
 
-                initBaseline();
-                setTimeout(initBaseline, 2500);
+                // 2. 监听生成类 fetch 请求，避免“点发送后瞬间切后台”漏掉开始态或非流式快速完成
+                if (!window.__stFetchNotifyPatched && typeof window.fetch === 'function') {
+                    window.__stFetchNotifyPatched = true;
+                    var origFetch = window.fetch.bind(window);
+                    window.fetch = function(input, init) {
+                        var urlStr = '';
+                        try {
+                            urlStr = typeof input === 'string' ? input : ((input && input.url) || '');
+                        } catch (e) {}
+                        var method = 'GET';
+                        try {
+                            method = ((init && init.method) || (input && input.method) || 'GET').toUpperCase();
+                        } catch (e) {}
 
-                var observer = new MutationObserver(function(mutations) {
+                        var isGenReq = method === 'POST' &&
+                            document.getElementById('chat') &&
+                            /\/generate\b|\/chat\/completions\b|\/completions\b|\/api\/backends\//i.test(urlStr);
+
+                        if (!isGenReq) {
+                            return origFetch.apply(window, arguments);
+                        }
+
+                        activeGenFetches++;
+                        wasGenerating = true;
+                        ensurePolling();
+
+                        function onFetchSettled() {
+                            if (activeGenFetches > 0) activeGenFetches--;
+                            setTimeout(function() {
+                                checkGenerationState();
+                            }, 180);
+                        }
+
+                        return origFetch.apply(window, arguments).then(function(res) {
+                            onFetchSettled();
+                            return res;
+                        }, function(err) {
+                            onFetchSettled();
+                            throw err;
+                        });
+                    };
+                }
+
+                syncBaselineFromDom();
+                setTimeout(syncBaselineFromDom, 2500);
+
+                var observer = new MutationObserver(function() {
                     checkGenerationState();
 
-                    // 非流式极速回复兜底：页面加载满 4 秒后，若在后台出现单条新增 AI 消息并稳定 1.4 秒，也触发提醒
-                    if (Date.now() - bootTime < 4000) return;
-                    if (!window.__stInBackground) {
-                        var cur = getLastAiMessageInfo();
-                        if (cur && cur.mesId > lastKnownAiMesId) {
-                            lastKnownAiMesId = cur.mesId;
+                    // 前台空闲时同步更新消息基线（支持切换为更短的新聊天时回落 mesId）
+                    if (!window.__stInBackground && !document.hidden) {
+                        if (!wasGenerating && !isGeneratingNow() && activeGenFetches === 0) {
+                            syncBaselineFromDom();
                         }
                         return;
                     }
-                    if (!wasGenerating && !isGeneratingNow()) {
+
+                    // 后台非流式极速回复兜底：页面加载满 4 秒后出现新 AI 消息并稳定 1.2 秒也触发提醒
+                    if (Date.now() - bootTime < 4000) return;
+                    if (!wasGenerating && !isGeneratingNow() && activeGenFetches === 0) {
                         var info = getLastAiMessageInfo();
                         if (info && lastKnownAiMesId >= 0 && info.mesId === lastKnownAiMesId + 1 && info.textLen > 0) {
                             if (settleTimer) clearTimeout(settleTimer);
                             settleTimer = setTimeout(function() {
                                 emitReplyFinishedIfNeeded();
-                            }, 1400);
+                            }, 1200);
                         }
                     }
                 });
@@ -4358,7 +5333,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         super.onResume()
         isActivityResumed = true
         cancelBackgroundReplyNotification()
-        webView.evaluateJavascript("window.__stInBackground = false;", null)
+        webView.resumeTimers()
+        webView.evaluateJavascript(
+            "window.__stEnterForeground ? window.__stEnterForeground() : (window.__stInBackground = false);",
+            null
+        )
         hideSystemBars()
         updateShakeSensorRegistration()
         if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) {
@@ -4368,6 +5347,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             updateFloatingTimeText()
             registerTimeReceiver()
         }
+        ensureFirstLaunchSettingsIfNeeded()
         // 若用户刚从系统“允许安装未知应用”设置页授权返回，自动继续拉起 APK 安装
         val pendingApk = pendingInstallApkFile
         if (pendingApk != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -4379,7 +5359,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onPause() {
         isActivityResumed = false
-        webView.evaluateJavascript("window.__stInBackground = true;", null)
+        webView.resumeTimers()
+        webView.evaluateJavascript(
+            "window.__stEnterBackground ? window.__stEnterBackground() : (window.__stInBackground = true);",
+            null
+        )
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
@@ -4388,12 +5372,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     override fun onDestroy() {
+        isActivityDestroying = true
         mainHandler.removeCallbacksAndMessages(null)
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         KeepAliveService.stop(this)
+
+        pendingHttpAuthQueue.forEach { runCatching { it.handler.cancel() } }
+        pendingHttpAuthQueue.clear()
+        pendingSslQueue.forEach { runCatching { it.handler.cancel() } }
+        pendingSslQueue.clear()
+
         settingsDialog?.dismiss()
         updateProgressDialog?.dismiss()
+        activeHttpAuthDialog?.dismiss()
+        activeAccountManagerDialog?.dismiss()
+        activeAddEditAccountDialog?.dismiss()
+        activeUpdateAvailableDialog?.dismiss()
+        activeUpdateErrorDialog?.dismiss()
+        activeSslDialog?.dismiss()
 
         (overlayWebView.parent as? ViewGroup)?.removeView(overlayWebView)
         overlayWebView.stopLoading()
