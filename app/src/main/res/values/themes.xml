@@ -9,19 +9,66 @@
         <item name="android:navigationBarColor">@android:color/transparent</item>
         <item name="android:enforceNavigationBarContrast" tools:targetApi="q">false</item>
         <item name="android:enforceStatusBarContrast" tools:targetApi="q">false</item>
+        <!-- 禁用系统 Force Dark 自动反色，防止国产 ROM 在深色模式下强行二次反色导致 WebView 原生弹窗白底白字 -->
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
         <!-- 适配刘海屏/挖孔屏延伸显示 -->
         <item name="android:windowLayoutInDisplayCutoutMode" tools:targetApi="o_mr1">shortEdges</item>
+        <!-- 显式绑定系统原生弹窗（含 WebView <select> 下拉选择框）与 AppCompat 弹窗兜底样式，确保背景与文字颜色永远成对匹配 -->
+        <item name="android:alertDialogTheme">@style/Theme.SillyTavernViewer.SystemAlertDialog</item>
+        <item name="alertDialogTheme">@style/Theme.SillyTavernViewer.SystemDialog</item>
+    </style>
+
+    <!-- 浅色模式下的系统原生弹窗（供 WebView <select> 等系统弹窗匹配白底深字） -->
+    <style name="Theme.SillyTavernViewer.SystemAlertDialog" parent="android:Theme.Material.Light.Dialog.Alert">
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:textColorPrimary">#1C1B1F</item>
+        <item name="android:textColorSecondary">#5F5C66</item>
+        <item name="android:textColorAlertDialogListItem">#1C1B1F</item>
+        <item name="android:colorAccent">#B88332</item>
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
+    </style>
+
+    <!-- 浅色模式下的 AppCompat 弹窗默认兜底样式 -->
+    <style name="Theme.SillyTavernViewer.SystemDialog" parent="Theme.AppCompat.Light.Dialog.Alert">
+        <item name="colorAccent">#B88332</item>
+        <item name="colorControlActivated">#B88332</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:textColorPrimary">#1C1B1F</item>
+        <item name="android:textColorSecondary">#5F5C66</item>
+        <item name="android:textColorAlertDialogListItem">#1C1B1F</item>
+        <item name="textColorAlertDialogListItem">#1C1B1F</item>
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
     </style>
 
     <!-- 显式深色弹窗主题（直接挂载在 Activity 上下文，避免 createConfigurationContext 导致 WindowManager.BadTokenException 闪退） -->
     <style name="Theme.SillyTavernViewer.Dialog.Dark" parent="Theme.AppCompat.Dialog.Alert">
         <item name="colorAccent">#D4A359</item>
         <item name="colorControlActivated">#D4A359</item>
+        <item name="android:colorBackground">#23202B</item>
+        <item name="android:colorBackgroundFloating">#23202B</item>
+        <item name="android:textColorPrimary">#F2EFF7</item>
+        <item name="android:textColorSecondary">#C2BCD0</item>
+        <item name="android:textColorAlertDialogListItem">#F2EFF7</item>
+        <item name="textColorAlertDialogListItem">#F2EFF7</item>
+        <item name="popupTheme">@style/ThemeOverlay.AppCompat.Dark</item>
+        <item name="android:popupTheme">@style/ThemeOverlay.AppCompat.Dark</item>
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
     </style>
 
     <!-- 显式浅色弹窗主题 -->
     <style name="Theme.SillyTavernViewer.Dialog.Light" parent="Theme.AppCompat.Light.Dialog.Alert">
         <item name="colorAccent">#B88332</item>
         <item name="colorControlActivated">#B88332</item>
+        <item name="android:colorBackground">#FFFFFF</item>
+        <item name="android:colorBackgroundFloating">#FFFFFF</item>
+        <item name="android:textColorPrimary">#1C1B1F</item>
+        <item name="android:textColorSecondary">#5F5C66</item>
+        <item name="android:textColorAlertDialogListItem">#1C1B1F</item>
+        <item name="textColorAlertDialogListItem">#1C1B1F</item>
+        <item name="popupTheme">@style/ThemeOverlay.AppCompat.Light</item>
+        <item name="android:popupTheme">@style/ThemeOverlay.AppCompat.Light</item>
+        <item name="android:forceDarkAllowed" tools:targetApi="q">false</item>
     </style>
 </resources>

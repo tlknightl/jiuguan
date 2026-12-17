@@ -83,6 +83,7 @@ import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.appcompat.view.ContextThemeWrapper
+import androidx.appcompat.widget.AppCompatSpinner
 import androidx.appcompat.widget.SwitchCompat
 import androidx.core.app.NotificationCompat
 import androidx.core.content.ContextCompat
@@ -274,6 +275,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // 后台 AI 回复提醒防抖时间戳
     private var lastReplyNotificationTime = 0L
 
+    // 记录上次系统夜间模式掩码，供 configChanges 拦截 uiMode 时同步刷新主题资源
+    private var lastUiNightModeMask: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
+
     private val notificationPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -389,6 +393,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+
+        lastUiNightModeMask = resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK
 
         // 开启沉浸式边到边布局
         WindowCompat.setDecorFitsSystemWindows(window, false)
@@ -1457,10 +1463,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
+     * 关闭系统 Force Dark / Algorithmic Darkening，防止国产 ROM 在深色模式下对网页或原生 <select> 弹窗强行二次反色导致白底白字
+     */
+    private fun disableWebViewForceDark(target: WebView) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            target.isForceDarkAllowed = false
+        }
+        target.settings.apply {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                setAlgorithmicDarkeningAllowed(false)
+            } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                @Suppress("DEPRECATION")
+                forceDark = WebSettings.FORCE_DARK_OFF
+            }
+        }
+    }
+
+    /**
      * 浮层 WebView 的独立配置：只负责浏览站外网页，绝不影响酒馆主页面
      */
     @SuppressLint("SetJavaScriptEnabled")
     private fun setupOverlayWebView() {
+        disableWebViewForceDark(overlayWebView)
         overlayWebView.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
@@ -1589,6 +1613,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
+        disableWebViewForceDark(webView)
 
         // 禁用 Android 系统自带的 Autofill 自动填充框架（彻底阻止点击密码框时系统弹窗索要“设备解锁码/锁屏密码”）
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -3045,7 +3070,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 textSize = 12.5f
                 setPadding(0, 0, 0, dp(4))
             }
-            val spinner = Spinner(themedCtx)
+            val spinner = AppCompatSpinner(themedCtx)
             val labels = accounts.map { "账户：${it.username}" }
             val adapter = ArrayAdapter(
                 themedCtx,
@@ -5328,6 +5353,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onAccuracyChanged(sensor: Sensor?, accuracy: Int) {
         // 无需处理
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        val newNightMask = newConfig.uiMode and Configuration.UI_MODE_NIGHT_MASK
+        if (newNightMask != lastUiNightModeMask) {
+            lastUiNightModeMask = newNightMask
+            // 确保在 configChanges 拦截 uiMode 不重建 Activity 的情况下，主题仍同步切换到对应日夜资源
+            theme.applyStyle(R.style.Theme_SillyTavernViewer, true)
+        }
     }
 
     override fun onResume() {
