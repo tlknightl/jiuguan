@@ -1873,7 +1873,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     /**
      * 将网页的 accept 属性（可能包含 `.png`, `.json`, `.jsonl`, `.charx` 等扩展名或 MIME 类型）解析为 Android 支持的 MIME 列表。
-     * 注意：部分国产手机系统的文件管理器对 `application/json` 过滤较严，且包含系统未注册的自定义扩展名时，必须保留 `*/*` 以确保所有文件可选。
+     * 注意：部分国产手机系统的文件管理器对 `application/json` 过滤较严，且包含系统未注册的自定义扩展名时，必须保留全类型通配符以确保所有文件可选。
      */
     private fun resolveAcceptMimeTypes(rawTypes: List<String>): List<String> {
         if (rawTypes.isEmpty()) return emptyList()
@@ -3307,7 +3307,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             addView(root)
         }
 
-        managerDialog = newThemedAlertDialogBuilder()
+        val createdDialog = newThemedAlertDialogBuilder()
             .setTitle("多账户管理 (免设备解锁码自动填充)")
             .setView(scrollWrapper)
             .setPositiveButton("+ 新增账户") { _, _ ->
@@ -3321,10 +3321,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 // 由 OnDismissListener 统一收尾调用 onClosed
             }
             .create()
+        managerDialog = createdDialog
 
-        managerDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(managerDialog) }
-        managerDialog.setOnDismissListener {
-            if (activeAccountManagerDialog === managerDialog) {
+        createdDialog.setOnShowListener { styleDialogButtonsToPreventMisalignment(createdDialog) }
+        createdDialog.setOnDismissListener {
+            if (activeAccountManagerDialog === createdDialog) {
                 activeAccountManagerDialog = null
             }
             if (!reopeningInternally && !isActivityDestroying && !isFinishing && !isDestroyed) {
@@ -3336,8 +3337,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
         }
-        activeAccountManagerDialog = managerDialog
-        managerDialog.show()
+        activeAccountManagerDialog = createdDialog
+        createdDialog.show()
     }
 
     /**
