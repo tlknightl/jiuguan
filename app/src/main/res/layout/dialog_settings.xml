@@ -106,6 +106,7 @@
         android:scrollbars="none">
 
         <LinearLayout
+            android:id="@+id/containerConsoleSections"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:orientation="vertical"
@@ -247,12 +248,14 @@
 
             <!-- 2×2 高频快捷磁贴网格 -->
             <LinearLayout
+                android:id="@+id/sectionTilesGrid"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="14dp"
                 android:orientation="vertical">
 
                 <LinearLayout
+                    android:id="@+id/rowTilesTop"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:baselineAligned="false"
@@ -361,6 +364,7 @@
                 </LinearLayout>
 
                 <LinearLayout
+                    android:id="@+id/rowTilesBottom"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="10dp"
@@ -847,7 +851,7 @@
                             android:layout_marginTop="1dp"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:text="极简哑光 · 深色"
+                            android:text="外观1"
                             android:textSize="11.5sp" />
                     </LinearLayout>
 
@@ -933,6 +937,7 @@
                 android:layout_marginBottom="10dp" />
 
             <HorizontalScrollView
+                android:id="@+id/sectionEasterEgg"
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
                 android:layout_gravity="center_horizontal"

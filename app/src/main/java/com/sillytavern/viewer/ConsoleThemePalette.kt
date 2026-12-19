@@ -1,26 +1,88 @@
 package com.sillytavern.viewer
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.ColorFilter
+import android.graphics.LinearGradient
 import android.graphics.Paint
 import android.graphics.Path
 import android.graphics.PixelFormat
+import android.graphics.Rect
+import android.graphics.RectF
+import android.graphics.Shader
+import android.graphics.Typeface
 import android.graphics.drawable.Drawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.LayerDrawable
+import android.util.Base64
 import android.view.Gravity
+import org.json.JSONArray
+import org.json.JSONObject
 import kotlin.math.PI
 import kotlin.math.sin
 
-/**
- * 控制台外观主题与绘制工具：
- * - STYLE_MATTE (0)：哑光极简（默认，原汁原味）
- * - STYLE_INK (1)：水墨风（生宣/砚墨底 + 远山淡墨晕染 + 朱砂方印点缀 + 衬线字体）
- * - STYLE_PIXEL_WINTER (2)：像素冬日风（雪昼/雪夜底 + 像素雪檐与雪花剪影 + 直角立体描边 + 等宽字体）
- *
- * 三套外观均同时支持深色与浅色模式。
- */
+data class ConsoleBackdropConfig(
+    val type: String = "auto",
+    val gradientStart: Int? = null,
+    val gradientEnd: Int? = null,
+    val gradientAngle: String = "top_bottom",
+    val patternColor: Int? = null,
+    val patternOpacity: Float = 0.25f,
+    val patternSpacingDp: Int = 18,
+    val cornerText: String = "",
+    val cornerTextColor: Int? = null,
+    val cornerTextOpacity: Float = 0.35f,
+    val bgImageBase64: String? = null,
+    val bgImageOpacity: Float = 0.28f,
+    val bgImageScale: String = "crop"
+)
+
+data class ConsoleLayoutConfig(
+    val sheetRadiusDp: Float? = null,
+    val cardRadiusDp: Float? = null,
+    val pillRadiusDp: Float? = null,
+    val inputRadiusDp: Float? = null,
+    val badgeRadiusDp: Float? = null,
+    val cardStrokeDp: Int? = null,
+    val pillStrokeDp: Int? = null,
+    val sheetStrokeDp: Int? = null,
+    val tileGapDp: Int? = null,
+    val sectionGapDp: Int? = null,
+    val cardPaddingDp: Int? = null,
+    val rootPaddingHorizontalDp: Int? = null,
+    val rowMinHeightDp: Int? = null,
+    val tileColumns: Int? = null,
+    val cardShadowOffsetDp: Int? = null,
+    val cardShadowColor: Int? = null,
+    val cardHighlightColor: Int? = null,
+    val cardHighlightHeightDp: Int? = null,
+    val dividerThicknessPx: Int? = null,
+    val fontFamily: String? = null,
+    val titleSizeSp: Float? = null,
+    val tileTitleSizeSp: Float? = null,
+    val rowTitleSizeSp: Float? = null,
+    val summarySizeSp: Float? = null,
+    val indicatorShape: String? = null,
+    val order: List<String>? = null,
+    val hiddenSections: Set<String>? = null,
+    val showFooterHint: Boolean? = null,
+    val showDividers: Boolean? = null,
+    val showStatusDots: Boolean? = null,
+    val showVersionBadge: Boolean? = null,
+    val titleText: String? = null,
+    val verBadgeText: String? = null
+)
+
+data class ImportedConsoleTheme(
+    val name: String,
+    val baseStyle: Int?,
+    val colors: JSONObject?,
+    val layout: ConsoleLayoutConfig?,
+    val backdrop: ConsoleBackdropConfig?
+)
+
 data class ConsoleThemePalette(
     val style: Int,
     val isDark: Boolean,
@@ -44,17 +106,42 @@ data class ConsoleThemePalette(
     val btnSecondaryText: Int,
     val danger: Int,
     val pixelShadow: Int = 0,
-    val pixelHighlight: Int = 0
+    val pixelHighlight: Int = 0,
+    val layoutConfig: ConsoleLayoutConfig? = null,
+    val backdropConfig: ConsoleBackdropConfig? = null
 ) {
     val isInk: Boolean get() = style == STYLE_INK
     val isPixelWinter: Boolean get() = style == STYLE_PIXEL_WINTER
 
-    fun effectiveRadius(defaultRadiusPx: Float, kind: String): Float {
+    fun fontFamilyTypeface(): Typeface {
+        return when (layoutConfig?.fontFamily?.lowercase()) {
+            "serif" -> Typeface.SERIF
+            "mono", "monospace" -> Typeface.MONOSPACE
+            "sans", "sans_serif", "sans-serif" -> Typeface.SANS_SERIF
+            else -> when {
+                isInk -> Typeface.SERIF
+                isPixelWinter -> Typeface.MONOSPACE
+                else -> Typeface.SANS_SERIF
+            }
+        }
+    }
+
+    fun effectiveRadius(defaultRadiusPx: Float, kind: String, density: Float = 2f): Float {
+        val overrideDp = when (kind) {
+            "sheet" -> layoutConfig?.sheetRadiusDp
+            "pill" -> layoutConfig?.pillRadiusDp
+            "input" -> layoutConfig?.inputRadiusDp ?: layoutConfig?.pillRadiusDp
+            "badge" -> layoutConfig?.badgeRadiusDp ?: layoutConfig?.pillRadiusDp
+            else -> layoutConfig?.cardRadiusDp
+        }
+        if (overrideDp != null) {
+            return overrideDp.coerceIn(0f, 36f) * density
+        }
         return when (style) {
             STYLE_PIXEL_WINTER -> 0f
             STYLE_INK -> when (kind) {
                 "sheet" -> (defaultRadiusPx * 0.45f).coerceAtMost(defaultRadiusPx)
-                "pill" -> (defaultRadiusPx * 0.22f).coerceAtMost(defaultRadiusPx)
+                "pill", "input", "badge" -> (defaultRadiusPx * 0.22f).coerceAtMost(defaultRadiusPx)
                 else -> (defaultRadiusPx * 0.28f).coerceAtMost(defaultRadiusPx)
             }
             else -> defaultRadiusPx
@@ -65,41 +152,65 @@ data class ConsoleThemePalette(
         fillColor: Int = surfaceTile,
         strokeColor: Int = borderSubtle,
         strokePx: Int = 1,
-        radiusPx: Float
+        radiusPx: Float,
+        density: Float = 2f
     ): Drawable {
-        if (isPixelWinter) {
-            val border = strokePx.coerceAtLeast(1)
-            val shadowOffset = border.coerceAtLeast(2)
+        val effRadius = effectiveRadius(radiusPx, "card", density)
+        val effStroke = layoutConfig?.cardStrokeDp?.let { (it * density).toInt().coerceAtLeast(0) } ?: strokePx
+        val customShadowDp = layoutConfig?.cardShadowOffsetDp
+        val useOffsetShadow = when {
+            customShadowDp != null -> customShadowDp > 0
+            isPixelWinter && effRadius <= 0.5f -> true
+            else -> false
+        }
+        if (useOffsetShadow) {
+            val border = effStroke.coerceAtLeast(0)
+            val shadowOffset = customShadowDp?.let { (it * density).toInt().coerceAtLeast(1) }
+                ?: border.coerceAtLeast(2)
+            val shadowCol = layoutConfig?.cardShadowColor
+                ?: if (pixelShadow != 0) pixelShadow else if (isDark) 0xFF080A0E.toInt() else 0x55000000
+            val hlCol = layoutConfig?.cardHighlightColor ?: pixelHighlight
+            val hlHeight = layoutConfig?.cardHighlightHeightDp?.let { (it * density).toInt() }
+                ?: if (hlCol != 0 && border > 0) (border / 2).coerceAtLeast(1) else 0
+
             val shadowLayer = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
-                setColor(pixelShadow)
+                cornerRadius = effRadius
+                setColor(shadowCol)
             }
             val faceLayer = GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
+                cornerRadius = effRadius
                 setColor(fillColor)
-                setStroke(border, strokeColor)
+                if (border > 0) setStroke(border, strokeColor)
             }
-            val highlightLayer = GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(pixelHighlight)
-            }
-            return LayerDrawable(arrayOf(shadowLayer, faceLayer, highlightLayer)).apply {
-                setLayerInset(0, shadowOffset, shadowOffset, 0, 0)
-                setLayerInset(1, 0, 0, shadowOffset, shadowOffset)
-                setLayerGravity(2, Gravity.TOP or Gravity.FILL_HORIZONTAL)
-                setLayerInset(2, border, border, shadowOffset + border, 0)
-                setLayerHeight(2, (border / 2).coerceAtLeast(1))
+            return if (hlCol != 0 && hlHeight > 0 && effRadius <= 1f) {
+                val highlightLayer = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    setColor(hlCol)
+                }
+                LayerDrawable(arrayOf(shadowLayer, faceLayer, highlightLayer)).apply {
+                    setLayerInset(0, shadowOffset, shadowOffset, 0, 0)
+                    setLayerInset(1, 0, 0, shadowOffset, shadowOffset)
+                    setLayerGravity(2, Gravity.TOP or Gravity.FILL_HORIZONTAL)
+                    setLayerInset(2, border, border, shadowOffset + border, 0)
+                    setLayerHeight(2, hlHeight)
+                }
+            } else {
+                LayerDrawable(arrayOf(shadowLayer, faceLayer)).apply {
+                    setLayerInset(0, shadowOffset, shadowOffset, 0, 0)
+                    setLayerInset(1, 0, 0, shadowOffset, shadowOffset)
+                }
             }
         }
-        val adjRadius = if (isInk) effectiveRadius(radiusPx, "card") else radiusPx
-        val adjStroke = if (isInk) strokePx.coerceAtLeast(1) else strokePx
+        val adjStroke = if (isInk && layoutConfig?.cardStrokeDp == null) effStroke.coerceAtLeast(1) else effStroke
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(fillColor)
             if (adjStroke > 0) {
                 setStroke(adjStroke, strokeColor)
             }
-            cornerRadius = adjRadius
+            cornerRadius = effRadius
         }
     }
 
@@ -107,48 +218,67 @@ data class ConsoleThemePalette(
         fillColor: Int,
         strokeColor: Int,
         strokePx: Int,
-        radiusPx: Float
+        radiusPx: Float,
+        density: Float = 2f,
+        kind: String = "pill"
     ): Drawable {
-        if (isPixelWinter) {
-            val border = strokePx.coerceAtLeast(1)
-            return GradientDrawable().apply {
-                shape = GradientDrawable.RECTANGLE
-                setColor(fillColor)
-                setStroke(border, strokeColor)
-            }
-        }
-        val adjRadius = if (isInk) effectiveRadius(radiusPx, "pill") else radiusPx
+        val effRadius = effectiveRadius(radiusPx, kind, density)
+        val effStroke = layoutConfig?.pillStrokeDp?.let { (it * density).toInt().coerceAtLeast(0) } ?: strokePx
         return GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(fillColor)
-            if (strokePx > 0) {
-                setStroke(strokePx, strokeColor)
+            if (effStroke > 0) {
+                setStroke(effStroke, strokeColor)
             }
-            cornerRadius = adjRadius
+            cornerRadius = effRadius
         }
     }
 
     fun indicatorDot(color: Int): Drawable {
-        return GradientDrawable().apply {
-            when (style) {
-                STYLE_PIXEL_WINTER -> {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = 0f
-                }
-                STYLE_INK -> {
-                    // 朱印式微方点
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = 2f
-                }
-                else -> {
-                    shape = GradientDrawable.OVAL
-                }
+        val overrideShape = layoutConfig?.indicatorShape?.lowercase()
+        val effectiveShape = when (overrideShape) {
+            "square", "rounded_square", "circle", "diamond", "bar" -> overrideShape
+            else -> when (style) {
+                STYLE_PIXEL_WINTER -> "square"
+                STYLE_INK -> "rounded_square"
+                else -> "circle"
             }
-            setColor(color)
+        }
+        return when (effectiveShape) {
+            "diamond" -> DiamondDrawable(color)
+            "bar" -> GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 99f
+                setColor(color)
+            }
+            "square" -> GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 0f
+                setColor(color)
+            }
+            "rounded_square" -> GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                cornerRadius = 2f
+                setColor(color)
+            }
+            else -> GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(color)
+            }
         }
     }
 
-    fun badgeDrawable(fillColor: Int, strokeColor: Int, strokePx: Int, radiusPx: Float): Drawable {
+    fun badgeDrawable(fillColor: Int, strokeColor: Int, strokePx: Int, radiusPx: Float, density: Float = 2f): Drawable {
+        if (layoutConfig?.badgeRadiusDp != null) {
+            return pillCard(
+                fillColor = fillColor,
+                strokeColor = if (isInk || isPixelWinter) accent else strokeColor,
+                strokePx = strokePx,
+                radiusPx = radiusPx,
+                density = density,
+                kind = "badge"
+            )
+        }
         return when (style) {
             STYLE_INK -> GradientDrawable().apply {
                 shape = GradientDrawable.RECTANGLE
@@ -166,39 +296,302 @@ data class ConsoleThemePalette(
                 fillColor = fillColor,
                 strokeColor = strokeColor,
                 strokePx = strokePx,
-                radiusPx = radiusPx
+                radiusPx = radiusPx,
+                density = density
             )
         }
     }
 
     fun topSheetBackground(topRadiusPx: Float, strokePx: Int, density: Float = 2f): Drawable {
-        val effRadius = effectiveRadius(topRadiusPx, "sheet")
+        val effRadius = effectiveRadius(topRadiusPx, "sheet", density)
+        val effStroke = layoutConfig?.sheetStrokeDp?.let { (it * density).toInt().coerceAtLeast(0) }
+            ?: layoutConfig?.cardStrokeDp?.let { (it * density).toInt().coerceAtLeast(0) }
+            ?: strokePx
+        val radii = floatArrayOf(
+            effRadius, effRadius,
+            effRadius, effRadius,
+            0f, 0f,
+            0f, 0f
+        )
         val base = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
             setColor(surfaceBase)
-            setStroke(strokePx.coerceAtLeast(1), if (isPixelWinter) borderActive else borderSubtle)
-            cornerRadii = floatArrayOf(
-                effRadius, effRadius,
-                effRadius, effRadius,
-                0f, 0f,
-                0f, 0f
+            if (effStroke > 0) {
+                setStroke(effStroke, if (isPixelWinter) borderActive else borderSubtle)
+            }
+            cornerRadii = radii
+        }
+
+        val bd = backdropConfig
+        val resolvedType = when (bd?.type?.lowercase()) {
+            null, "", "auto" -> when (style) {
+                STYLE_INK -> "ink"
+                STYLE_PIXEL_WINTER -> "pixel_winter"
+                else -> "none"
+            }
+            else -> bd.type.lowercase()
+        }
+
+        val layers = mutableListOf<Drawable>(base)
+        if (bd?.gradientStart != null && bd.gradientEnd != null && resolvedType == "gradient") {
+            layers.add(GradientBackdropDrawable(bd.gradientStart, bd.gradientEnd, bd.gradientAngle, effRadius))
+        }
+        val decodedBg = bd?.bgImageBase64?.let { decodeBase64BitmapSafe(it) }
+        if (decodedBg != null) {
+            layers.add(
+                ImageBackdropDrawable(
+                    bitmap = decodedBg,
+                    opacity = bd.bgImageOpacity.coerceIn(0f, 1f),
+                    scaleMode = bd.bgImageScale,
+                    topRadiusPx = effRadius
+                )
             )
         }
-        return when (style) {
-            STYLE_INK -> LayerDrawable(arrayOf(base, InkWashBackdropDrawable(isDark, density)))
-            STYLE_PIXEL_WINTER -> LayerDrawable(
-                arrayOf(base, PixelWinterBackdropDrawable(isDark, density, strokePx.coerceAtLeast(1)))
+        when (resolvedType) {
+            "ink" -> layers.add(InkWashBackdropDrawable(isDark, density, bd?.patternColor))
+            "pixel_winter" -> layers.add(PixelWinterBackdropDrawable(isDark, density, effStroke.coerceAtLeast(1)))
+            "dots", "grid", "scanlines" -> layers.add(
+                PatternBackdropDrawable(
+                    kind = resolvedType,
+                    color = bd?.patternColor ?: borderSubtle,
+                    opacity = (bd?.patternOpacity ?: 0.25f).coerceIn(0.02f, 1f),
+                    spacingPx = ((bd?.patternSpacingDp ?: 18).coerceIn(6, 64) * density).toInt().coerceAtLeast(6),
+                    density = density,
+                    topRadiusPx = effRadius
+                )
             )
-            else -> base
         }
+        if (bd != null && bd.cornerText.isNotBlank()) {
+            layers.add(
+                CornerTextBackdropDrawable(
+                    text = bd.cornerText.take(8),
+                    color = bd.cornerTextColor ?: accent,
+                    opacity = bd.cornerTextOpacity.coerceIn(0.05f, 1f),
+                    typeface = fontFamilyTypeface(),
+                    density = density
+                )
+            )
+        }
+        if (effStroke > 0 && layers.size > 1) {
+            layers.add(GradientDrawable().apply {
+                shape = GradientDrawable.RECTANGLE
+                setColor(Color.TRANSPARENT)
+                setStroke(effStroke, if (isPixelWinter) borderActive else borderSubtle)
+                cornerRadii = radii
+            })
+        }
+        return if (layers.size == 1) base else LayerDrawable(layers.toTypedArray())
     }
 
-    /**
-     * 水墨风背景装饰：极低透明度的淡墨远山层叠与宣纸纤维短纹，仅绘制在弹窗底层，不影响文字对比度。
-     */
+    private class DiamondDrawable(private val color: Int) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
+        private val path = Path()
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            val cx = b.exactCenterX()
+            val cy = b.exactCenterY()
+            path.reset()
+            path.moveTo(cx, b.top.toFloat())
+            path.lineTo(b.right.toFloat(), cy)
+            path.lineTo(cx, b.bottom.toFloat())
+            path.lineTo(b.left.toFloat(), cy)
+            path.close()
+            paint.color = color
+            canvas.drawPath(path, paint)
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    private class GradientBackdropDrawable(
+        private val startColor: Int,
+        private val endColor: Int,
+        private val angle: String,
+        private val topRadiusPx: Float
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val clipPath = Path()
+        private val rectF = RectF()
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            val w = b.width().toFloat()
+            val h = b.height().toFloat()
+            val (x0, y0, x1, y1) = when (angle.lowercase()) {
+                "left_right" -> floatArrayOf(0f, 0f, w, 0f)
+                "tl_br" -> floatArrayOf(0f, 0f, w, h)
+                "tr_bl" -> floatArrayOf(w, 0f, 0f, h)
+                else -> floatArrayOf(0f, 0f, 0f, h)
+            }
+            paint.shader = LinearGradient(x0, y0, x1, y1, startColor, endColor, Shader.TileMode.CLAMP)
+            rectF.set(b)
+            clipPath.reset()
+            clipPath.addRoundRect(
+                rectF,
+                floatArrayOf(topRadiusPx, topRadiusPx, topRadiusPx, topRadiusPx, 0f, 0f, 0f, 0f),
+                Path.Direction.CW
+            )
+            canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawRect(rectF, paint)
+            canvas.restore()
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    private class PatternBackdropDrawable(
+        private val kind: String,
+        private val color: Int,
+        private val opacity: Float,
+        private val spacingPx: Int,
+        private val density: Float,
+        private val topRadiusPx: Float
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
+        private val clipPath = Path()
+        private val rectF = RectF()
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            val alpha = (opacity * 255f).toInt().coerceIn(4, 255)
+            paint.color = Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
+            rectF.set(b)
+            clipPath.reset()
+            clipPath.addRoundRect(
+                rectF,
+                floatArrayOf(topRadiusPx, topRadiusPx, topRadiusPx, topRadiusPx, 0f, 0f, 0f, 0f),
+                Path.Direction.CW
+            )
+            canvas.save()
+            canvas.clipPath(clipPath)
+            when (kind) {
+                "dots" -> {
+                    paint.style = Paint.Style.FILL
+                    val r = (1.1f * density).coerceAtLeast(1.2f)
+                    var y = spacingPx / 2
+                    while (y < b.height()) {
+                        var x = spacingPx / 2
+                        while (x < b.width()) {
+                            canvas.drawCircle(x.toFloat(), y.toFloat(), r, paint)
+                            x += spacingPx
+                        }
+                        y += spacingPx
+                    }
+                }
+                "grid" -> {
+                    paint.style = Paint.Style.STROKE
+                    paint.strokeWidth = (0.8f * density).coerceAtLeast(1f)
+                    var x = 0
+                    while (x < b.width()) {
+                        canvas.drawLine(x.toFloat(), 0f, x.toFloat(), b.height().toFloat(), paint)
+                        x += spacingPx
+                    }
+                    var y = 0
+                    while (y < b.height()) {
+                        canvas.drawLine(0f, y.toFloat(), b.width().toFloat(), y.toFloat(), paint)
+                        y += spacingPx
+                    }
+                }
+                "scanlines" -> {
+                    paint.style = Paint.Style.FILL
+                    val lineH = (1.2f * density).coerceAtLeast(1f)
+                    val step = (spacingPx / 3).coerceAtLeast(4)
+                    var y = 0
+                    while (y < b.height()) {
+                        canvas.drawRect(0f, y.toFloat(), b.width().toFloat(), y + lineH, paint)
+                        y += step
+                    }
+                }
+            }
+            canvas.restore()
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    private class ImageBackdropDrawable(
+        private val bitmap: Bitmap,
+        private val opacity: Float,
+        private val scaleMode: String,
+        private val topRadiusPx: Float
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
+        private val clipPath = Path()
+        private val rectF = RectF()
+        private val dstRect = Rect()
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty || bitmap.isRecycled) return
+            val bw = bitmap.width.toFloat()
+            val bh = bitmap.height.toFloat()
+            val vw = b.width().toFloat()
+            val vh = b.height().toFloat()
+            if (bw <= 0f || bh <= 0f) return
+            val scale = if (scaleMode.equals("fit", ignoreCase = true)) {
+                minOf(vw / bw, vh / bh)
+            } else {
+                maxOf(vw / bw, vh / bh)
+            }
+            val dw = (bw * scale).toInt()
+            val dh = (bh * scale).toInt()
+            val left = b.left + (b.width() - dw) / 2
+            val top = b.top + (b.height() - dh) / 2
+            dstRect.set(left, top, left + dw, top + dh)
+            paint.alpha = (opacity * 255f).toInt().coerceIn(0, 255)
+            rectF.set(b)
+            clipPath.reset()
+            clipPath.addRoundRect(
+                rectF,
+                floatArrayOf(topRadiusPx, topRadiusPx, topRadiusPx, topRadiusPx, 0f, 0f, 0f, 0f),
+                Path.Direction.CW
+            )
+            canvas.save()
+            canvas.clipPath(clipPath)
+            canvas.drawBitmap(bitmap, null, dstRect, paint)
+            canvas.restore()
+        }
+        override fun setAlpha(alpha: Int) { paint.alpha = alpha }
+        override fun setColorFilter(colorFilter: ColorFilter?) { paint.colorFilter = colorFilter }
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
+    private class CornerTextBackdropDrawable(
+        private val text: String,
+        private val color: Int,
+        private val opacity: Float,
+        private val typeface: Typeface,
+        private val density: Float
+    ) : Drawable() {
+        private val paint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            textAlign = Paint.Align.RIGHT
+        }
+        override fun draw(canvas: Canvas) {
+            val b = bounds
+            if (b.isEmpty) return
+            val alpha = (opacity * 255f).toInt().coerceIn(8, 255)
+            paint.color = Color.argb(alpha, Color.red(color), Color.green(color), Color.blue(color))
+            paint.typeface = Typeface.create(typeface, Typeface.BOLD)
+            paint.textSize = 26f * density
+            canvas.drawText(text, b.right - 14f * density, b.bottom - 14f * density, paint)
+        }
+        override fun setAlpha(alpha: Int) {}
+        override fun setColorFilter(colorFilter: ColorFilter?) {}
+        @Deprecated("Deprecated in Java")
+        override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
+    }
+
     private class InkWashBackdropDrawable(
         private val isDark: Boolean,
-        private val density: Float
+        private val density: Float,
+        private val customInkColor: Int? = null
     ) : Drawable() {
         private val paint = Paint(Paint.ANTI_ALIAS_FLAG)
         private val ridgePath = Path()
@@ -209,10 +602,9 @@ data class ConsoleThemePalette(
             val h = b.height().toFloat()
             if (w <= 0f || h <= 0f) return
 
-            val inkRgb = if (isDark) Color.rgb(214, 204, 186) else Color.rgb(42, 37, 32)
+            val inkRgb = customInkColor ?: if (isDark) Color.rgb(214, 204, 186) else Color.rgb(42, 37, 32)
             val sealRgb = if (isDark) Color.rgb(196, 98, 86) else Color.rgb(166, 61, 50)
 
-            // 1. 宣纸纤维微纹（固定伪随机坐标，避免闪烁）
             paint.style = Paint.Style.STROKE
             paint.strokeWidth = 0.8f * density
             paint.color = Color.argb(if (isDark) 10 else 11, Color.red(inkRgb), Color.green(inkRgb), Color.blue(inkRgb))
@@ -224,32 +616,15 @@ data class ConsoleThemePalette(
                 canvas.drawLine(fx, fy, fx + len, fy + dy, paint)
             }
 
-            // 2. 右上角一抹淡墨云气晕染
             paint.style = Paint.Style.FILL
             paint.color = Color.argb(if (isDark) 12 else 10, Color.red(inkRgb), Color.green(inkRgb), Color.blue(inkRgb))
             canvas.drawCircle(w * 0.90f, h * 0.08f, w * 0.24f, paint)
             paint.color = Color.argb(if (isDark) 9 else 8, Color.red(inkRgb), Color.green(inkRgb), Color.blue(inkRgb))
             canvas.drawCircle(w * 0.78f, h * 0.04f, w * 0.16f, paint)
 
-            // 3. 底部两层远山淡墨轮廓（平缓留白）
-            drawMountainLayer(
-                canvas, w, h,
-                baseY = h * 0.84f,
-                amp = h * 0.055f,
-                phase = 0.4f,
-                alpha = if (isDark) 16 else 14,
-                rgb = inkRgb
-            )
-            drawMountainLayer(
-                canvas, w, h,
-                baseY = h * 0.91f,
-                amp = h * 0.038f,
-                phase = 2.1f,
-                alpha = if (isDark) 24 else 20,
-                rgb = inkRgb
-            )
+            drawMountainLayer(canvas, w, h, h * 0.84f, h * 0.055f, 0.4f, if (isDark) 16 else 14, inkRgb)
+            drawMountainLayer(canvas, w, h, h * 0.91f, h * 0.038f, 2.1f, if (isDark) 24 else 20, inkRgb)
 
-            // 4. 右下角微缩朱砂方印落款装饰（极小不抢眼）
             val stampSize = 8f * density
             val sx = w - stampSize - 14f * density
             val sy = h - stampSize - 14f * density
@@ -295,9 +670,6 @@ data class ConsoleThemePalette(
         override fun getOpacity(): Int = PixelFormat.TRANSLUCENT
     }
 
-    /**
-     * 像素冬日风背景装饰：整数格点像素积雪檐边、稀疏十字像素雪花与极淡冬杉山脊剪影。
-     */
     private class PixelWinterBackdropDrawable(
         private val isDark: Boolean,
         private val density: Float,
@@ -315,13 +687,11 @@ data class ConsoleThemePalette(
             if (w <= 0 || h <= 0) return
 
             val px = (3f * density).toInt().coerceAtLeast(3)
-
             val snowColor = if (isDark) Color.argb(38, 224, 240, 255) else Color.argb(145, 255, 255, 255)
             val snowEdgeColor = if (isDark) Color.argb(22, 156, 197, 234) else Color.argb(65, 114, 146, 178)
             val pineColor = if (isDark) Color.argb(26, 112, 158, 196) else Color.argb(24, 48, 82, 114)
             val flakeColor = if (isDark) Color.argb(58, 222, 239, 255) else Color.argb(165, 255, 255, 255)
 
-            // 1. 顶部像素积雪檐边（整数格子错落垂坠）
             val cols = (w / px) + 1
             for (c in 0 until cols) {
                 val pattern = (c * 5 + 3) % 7
@@ -346,7 +716,6 @@ data class ConsoleThemePalette(
                 )
             }
 
-            // 2. 顶部两侧与边缘稀疏像素十字雪花（克制点缀，避免杂乱）
             val flakes = arrayOf(
                 floatArrayOf(0.08f, 0.08f, 1f),
                 floatArrayOf(0.24f, 0.12f, 0f),
@@ -364,16 +733,13 @@ data class ConsoleThemePalette(
                 val gx = ((f[0] * w).toInt() / px) * px
                 val gy = ((f[1] * h).toInt() / px) * px
                 if (f[2] > 0.5f) {
-                    // 十字像素雪花
-                    canvas.drawRect((gx).toFloat(), (gy - px).toFloat(), (gx + px).toFloat(), (gy + px * 2).toFloat(), paint)
-                    canvas.drawRect((gx - px).toFloat(), (gy).toFloat(), (gx + px * 2).toFloat(), (gy + px).toFloat(), paint)
+                    canvas.drawRect(gx.toFloat(), (gy - px).toFloat(), (gx + px).toFloat(), (gy + px * 2).toFloat(), paint)
+                    canvas.drawRect((gx - px).toFloat(), gy.toFloat(), (gx + px * 2).toFloat(), (gy + px).toFloat(), paint)
                 } else {
-                    // 单粒像素雪点
                     canvas.drawRect(gx.toFloat(), gy.toFloat(), (gx + px).toFloat(), (gy + px).toFloat(), paint)
                 }
             }
 
-            // 3. 底部像素阶梯雪地与小雪杉剪影
             paint.color = pineColor
             val floorY = h - px * 2
             canvas.drawRect(0f, floorY.toFloat(), w.toFloat(), h.toFloat(), paint)
@@ -410,10 +776,372 @@ data class ConsoleThemePalette(
         const val STYLE_INK = 1
         const val STYLE_PIXEL_WINTER = 2
 
+        private var cachedBgBase64Key: String? = null
+        private var cachedBgBitmap: Bitmap? = null
+
+        private fun decodeBase64BitmapSafe(raw: String): Bitmap? {
+            if (raw.isBlank()) return null
+            val stripped = raw.substringAfter("base64,", raw).trim()
+            if (stripped.length > 480_000) return null
+            if (stripped == cachedBgBase64Key && cachedBgBitmap?.isRecycled == false) {
+                return cachedBgBitmap
+            }
+            return try {
+                val bytes = Base64.decode(stripped, Base64.DEFAULT)
+                val boundsOpts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                BitmapFactory.decodeByteArray(bytes, 0, bytes.size, boundsOpts)
+                var sample = 1
+                while (boundsOpts.outWidth / sample > 1280 || boundsOpts.outHeight / sample > 1280) {
+                    sample *= 2
+                }
+                val decodeOpts = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                    inPreferredConfig = Bitmap.Config.ARGB_8888
+                }
+                val bmp = BitmapFactory.decodeByteArray(bytes, 0, bytes.size, decodeOpts)
+                cachedBgBase64Key = stripped
+                cachedBgBitmap = bmp
+                bmp
+            } catch (_: Exception) {
+                null
+            }
+        }
+
         fun styleDisplayName(style: Int): String = when (style) {
-            STYLE_INK -> "水墨风"
-            STYLE_PIXEL_WINTER -> "像素冬日"
-            else -> "极简哑光"
+            STYLE_INK -> "外观2"
+            STYLE_PIXEL_WINTER -> "外观3"
+            else -> "外观1"
+        }
+
+        fun parseHexColor(raw: String?): Int? {
+            if (raw.isNullOrBlank()) return null
+            val cleaned = raw.trim().removePrefix("#")
+            val expanded = when (cleaned.length) {
+                3 -> buildString {
+                    append("FF")
+                    for (ch in cleaned) { append(ch); append(ch) }
+                }
+                6 -> "FF$cleaned"
+                8 -> cleaned
+                else -> return null
+            }
+            return try {
+                expanded.toLong(16).toInt()
+            } catch (_: Exception) {
+                null
+            }
+        }
+
+        fun formatHexColor(color: Int, includeAlpha: Boolean = false): String {
+            val a = Color.alpha(color)
+            return if (includeAlpha || a != 0xFF) {
+                String.format("#%08X", color)
+            } else {
+                String.format("#%06X", color and 0x00FFFFFF)
+            }
+        }
+
+        fun applyColorOverrides(base: ConsoleThemePalette, colorsObj: JSONObject?): ConsoleThemePalette {
+            if (colorsObj == null || colorsObj.length() == 0) return base
+            fun pick(key: String, fallback: Int): Int {
+                return if (colorsObj.has(key)) {
+                    parseHexColor(colorsObj.optString(key, "")) ?: fallback
+                } else {
+                    fallback
+                }
+            }
+            val newAccent = pick("accent", base.accent)
+            val accentChanged = colorsObj.has("accent") && newAccent != base.accent
+            val newBorderActive = if (colorsObj.has("borderActive")) {
+                pick("borderActive", base.borderActive)
+            } else if (accentChanged) {
+                newAccent
+            } else {
+                base.borderActive
+            }
+            val newBtnPrimaryBg = if (colorsObj.has("btnPrimaryBg")) {
+                pick("btnPrimaryBg", base.btnPrimaryBg)
+            } else if (accentChanged) {
+                newAccent
+            } else {
+                base.btnPrimaryBg
+            }
+            return base.copy(
+                surfaceBase = pick("surfaceBase", base.surfaceBase),
+                surfaceTile = pick("surfaceTile", base.surfaceTile),
+                surfaceTileActive = pick("surfaceTileActive", base.surfaceTileActive),
+                surfacePill = pick("surfacePill", base.surfacePill),
+                surfacePillActive = pick("surfacePillActive", base.surfacePillActive),
+                surfaceInput = pick("surfaceInput", base.surfaceInput),
+                borderSubtle = pick("borderSubtle", base.borderSubtle),
+                borderActive = newBorderActive,
+                divider = pick("divider", base.divider),
+                textPrimary = pick("textPrimary", base.textPrimary),
+                textSecondary = pick("textSecondary", base.textSecondary),
+                accent = newAccent,
+                statusOn = pick("statusOn", base.statusOn),
+                statusOff = pick("statusOff", base.statusOff),
+                btnPrimaryBg = newBtnPrimaryBg,
+                btnPrimaryText = pick("btnPrimaryText", base.btnPrimaryText),
+                btnSecondaryBg = pick("btnSecondaryBg", base.btnSecondaryBg),
+                btnSecondaryText = pick("btnSecondaryText", base.btnSecondaryText),
+                danger = pick("danger", base.danger),
+                pixelShadow = pick("pixelShadow", base.pixelShadow),
+                pixelHighlight = pick("pixelHighlight", base.pixelHighlight)
+            )
+        }
+
+        fun parseImportedThemeJson(jsonStr: String): ImportedConsoleTheme? {
+            if (jsonStr.isBlank()) return null
+            val root = try {
+                JSONObject(jsonStr.trim())
+            } catch (_: Exception) {
+                return null
+            }
+            val rawName = root.optString("name", "").trim().take(24)
+            val displayName = rawName.ifEmpty { "JSON" }
+            val baseStyle = if (root.has("baseStyle") && !root.isNull("baseStyle")) {
+                root.optInt("baseStyle", STYLE_MATTE).coerceIn(STYLE_MATTE, STYLE_PIXEL_WINTER)
+            } else {
+                null
+            }
+            val colorsObj = root.optJSONObject("colors") ?: run {
+                val flat = JSONObject()
+                val keys = arrayOf(
+                    "surfaceBase", "surfaceTile", "surfaceTileActive",
+                    "surfacePill", "surfacePillActive", "surfaceInput",
+                    "borderSubtle", "borderActive", "divider",
+                    "textPrimary", "textSecondary", "accent",
+                    "statusOn", "statusOff",
+                    "btnPrimaryBg", "btnPrimaryText",
+                    "btnSecondaryBg", "btnSecondaryText",
+                    "danger", "pixelShadow", "pixelHighlight"
+                )
+                for (k in keys) {
+                    if (root.has(k) && parseHexColor(root.optString(k, "")) != null) {
+                        flat.put(k, root.optString(k))
+                    }
+                }
+                if (flat.length() > 0) flat else null
+            }
+
+            val layoutConfig = root.optJSONObject("layout")?.let { lo ->
+                fun optFloat(k: String, minV: Float, maxV: Float): Float? {
+                    if (!lo.has(k) || lo.isNull(k)) return null
+                    val d = lo.optDouble(k, Double.NaN)
+                    return if (d.isNaN()) null else d.toFloat().coerceIn(minV, maxV)
+                }
+                fun optIntClamped(k: String, minV: Int, maxV: Int): Int? {
+                    if (!lo.has(k) || lo.isNull(k)) return null
+                    val v = lo.optInt(k, Int.MIN_VALUE)
+                    return if (v == Int.MIN_VALUE) null else v.coerceIn(minV, maxV)
+                }
+                fun optBool(k: String): Boolean? {
+                    return if (lo.has(k) && !lo.isNull(k)) lo.optBoolean(k) else null
+                }
+                fun optColor(k: String): Int? {
+                    return if (lo.has(k) && !lo.isNull(k)) parseHexColor(lo.optString(k, "")) else null
+                }
+                val fontStr = lo.optString("fontFamily", "").trim().lowercase().takeIf {
+                    it in setOf("sans", "sans_serif", "sans-serif", "serif", "mono", "monospace")
+                }
+                val indStr = lo.optString("indicatorShape", "").trim().lowercase().takeIf {
+                    it in setOf("circle", "square", "rounded_square", "diamond", "bar")
+                }
+                val allowedOrder = setOf("bookmarks", "tiles", "perf", "pip", "rows", "easter")
+                val orderList = lo.optJSONArray("order")?.let { arr ->
+                    val list = mutableListOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optString(i, "").trim().lowercase()
+                        if (item in allowedOrder && item !in list) list.add(item)
+                    }
+                    list.takeIf { it.isNotEmpty() }
+                }
+                val allowedHidden = setOf("perf", "pip", "easter", "footer")
+                val hiddenSet = lo.optJSONArray("hiddenSections")?.let { arr ->
+                    val set = mutableSetOf<String>()
+                    for (i in 0 until arr.length()) {
+                        val item = arr.optString(i, "").trim().lowercase()
+                        if (item in allowedHidden) set.add(item)
+                    }
+                    set.takeIf { it.isNotEmpty() }
+                }
+                val tileCols = optIntClamped("tileColumns", 1, 2)
+                val titleText = lo.optString("titleText", "").trim().take(12).takeIf { it.isNotEmpty() }
+                val verBadgeText = lo.optString("verBadgeText", "").trim().take(10).takeIf { it.isNotEmpty() }
+
+                ConsoleLayoutConfig(
+                    sheetRadiusDp = optFloat("sheetRadiusDp", 0f, 36f),
+                    cardRadiusDp = optFloat("cardRadiusDp", 0f, 28f),
+                    pillRadiusDp = optFloat("pillRadiusDp", 0f, 28f),
+                    inputRadiusDp = optFloat("inputRadiusDp", 0f, 24f),
+                    badgeRadiusDp = optFloat("badgeRadiusDp", 0f, 18f),
+                    cardStrokeDp = optIntClamped("cardStrokeDp", 0, 4),
+                    pillStrokeDp = optIntClamped("pillStrokeDp", 0, 4),
+                    sheetStrokeDp = optIntClamped("sheetStrokeDp", 0, 4),
+                    tileGapDp = optIntClamped("tileGapDp", 0, 24),
+                    sectionGapDp = optIntClamped("sectionGapDp", 0, 28),
+                    cardPaddingDp = optIntClamped("cardPaddingDp", 6, 24),
+                    rootPaddingHorizontalDp = optIntClamped("rootPaddingHorizontalDp", 8, 28),
+                    rowMinHeightDp = optIntClamped("rowMinHeightDp", 36, 72),
+                    tileColumns = tileCols,
+                    cardShadowOffsetDp = optIntClamped("cardShadowOffsetDp", 0, 8),
+                    cardShadowColor = optColor("cardShadowColor"),
+                    cardHighlightColor = optColor("cardHighlightColor"),
+                    cardHighlightHeightDp = optIntClamped("cardHighlightHeightDp", 0, 4),
+                    dividerThicknessPx = optIntClamped("dividerThicknessPx", 0, 6),
+                    fontFamily = fontStr,
+                    titleSizeSp = optFloat("titleSizeSp", 14f, 24f),
+                    tileTitleSizeSp = optFloat("tileTitleSizeSp", 11f, 18f),
+                    rowTitleSizeSp = optFloat("rowTitleSizeSp", 11f, 18f),
+                    summarySizeSp = optFloat("summarySizeSp", 9f, 15f),
+                    indicatorShape = indStr,
+                    order = orderList,
+                    hiddenSections = hiddenSet,
+                    showFooterHint = optBool("showFooterHint"),
+                    showDividers = optBool("showDividers"),
+                    showStatusDots = optBool("showStatusDots"),
+                    showVersionBadge = optBool("showVersionBadge"),
+                    titleText = titleText,
+                    verBadgeText = verBadgeText
+                )
+            }
+
+            val backdropConfig = root.optJSONObject("backdrop")?.let { bd ->
+                val rawType = bd.optString("type", "auto").trim().lowercase()
+                val validType = if (rawType in setOf("auto", "none", "ink", "pixel_winter", "dots", "grid", "scanlines", "gradient")) {
+                    rawType
+                } else {
+                    "auto"
+                }
+                val rawAngle = bd.optString("gradientAngle", "top_bottom").trim().lowercase()
+                val validAngle = if (rawAngle in setOf("top_bottom", "left_right", "tl_br", "tr_bl")) {
+                    rawAngle
+                } else {
+                    "top_bottom"
+                }
+                val rawScale = bd.optString("bgImageScale", "crop").trim().lowercase()
+                val validScale = if (rawScale == "fit") "fit" else "crop"
+                ConsoleBackdropConfig(
+                    type = validType,
+                    gradientStart = parseHexColor(bd.optString("gradientStart", "")),
+                    gradientEnd = parseHexColor(bd.optString("gradientEnd", "")),
+                    gradientAngle = validAngle,
+                    patternColor = parseHexColor(bd.optString("patternColor", "")),
+                    patternOpacity = bd.optDouble("patternOpacity", 0.25).toFloat().coerceIn(0.02f, 1f),
+                    patternSpacingDp = bd.optInt("patternSpacingDp", 18).coerceIn(6, 64),
+                    cornerText = bd.optString("cornerText", "").trim().take(8),
+                    cornerTextColor = parseHexColor(bd.optString("cornerTextColor", "")),
+                    cornerTextOpacity = bd.optDouble("cornerTextOpacity", 0.35).toFloat().coerceIn(0.05f, 1f),
+                    bgImageBase64 = bd.optString("bgImageBase64", "").trim().takeIf { it.isNotEmpty() && it.length <= 480_000 },
+                    bgImageOpacity = bd.optDouble("bgImageOpacity", 0.28).toFloat().coerceIn(0f, 1f),
+                    bgImageScale = validScale
+                )
+            }
+
+            if (colorsObj == null && layoutConfig == null && backdropConfig == null && baseStyle == null) {
+                return null
+            }
+            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig)
+        }
+
+        fun exportThemeToJson(palette: ConsoleThemePalette, name: String): String {
+            val colors = JSONObject().apply {
+                put("surfaceBase", formatHexColor(palette.surfaceBase))
+                put("surfaceTile", formatHexColor(palette.surfaceTile, includeAlpha = Color.alpha(palette.surfaceTile) != 255))
+                put("surfaceTileActive", formatHexColor(palette.surfaceTileActive, includeAlpha = Color.alpha(palette.surfaceTileActive) != 255))
+                put("surfacePill", formatHexColor(palette.surfacePill, includeAlpha = Color.alpha(palette.surfacePill) != 255))
+                put("surfacePillActive", formatHexColor(palette.surfacePillActive, includeAlpha = Color.alpha(palette.surfacePillActive) != 255))
+                put("surfaceInput", formatHexColor(palette.surfaceInput))
+                put("borderSubtle", formatHexColor(palette.borderSubtle))
+                put("borderActive", formatHexColor(palette.borderActive))
+                put("divider", formatHexColor(palette.divider))
+                put("textPrimary", formatHexColor(palette.textPrimary))
+                put("textSecondary", formatHexColor(palette.textSecondary))
+                put("accent", formatHexColor(palette.accent))
+                put("statusOn", formatHexColor(palette.statusOn))
+                put("statusOff", formatHexColor(palette.statusOff))
+                put("btnPrimaryBg", formatHexColor(palette.btnPrimaryBg))
+                put("btnPrimaryText", formatHexColor(palette.btnPrimaryText))
+                put("btnSecondaryBg", formatHexColor(palette.btnSecondaryBg))
+                put("btnSecondaryText", formatHexColor(palette.btnSecondaryText))
+                put("danger", formatHexColor(palette.danger))
+                if (palette.pixelShadow != 0) put("pixelShadow", formatHexColor(palette.pixelShadow))
+                if (palette.pixelHighlight != 0) put("pixelHighlight", formatHexColor(palette.pixelHighlight, includeAlpha = true))
+            }
+            val cfg = palette.layoutConfig
+            val defaultFont = when {
+                palette.isInk -> "serif"
+                palette.isPixelWinter -> "mono"
+                else -> "sans"
+            }
+            val defaultInd = when {
+                palette.isPixelWinter -> "square"
+                palette.isInk -> "rounded_square"
+                else -> "circle"
+            }
+            val layout = JSONObject().apply {
+                put("sheetRadiusDp", (cfg?.sheetRadiusDp ?: when { palette.isPixelWinter -> 0; palette.isInk -> 9; else -> 20 }).toDouble())
+                put("cardRadiusDp", (cfg?.cardRadiusDp ?: when { palette.isPixelWinter -> 0; palette.isInk -> 4; else -> 14 }).toDouble())
+                put("pillRadiusDp", (cfg?.pillRadiusDp ?: when { palette.isPixelWinter -> 0; palette.isInk -> 4; else -> 18 }).toDouble())
+                put("inputRadiusDp", (cfg?.inputRadiusDp ?: when { palette.isPixelWinter -> 0; palette.isInk -> 3; else -> 10 }).toDouble())
+                put("badgeRadiusDp", (cfg?.badgeRadiusDp ?: when { palette.isPixelWinter -> 0; palette.isInk -> 2; else -> 10 }).toDouble())
+                put("cardStrokeDp", cfg?.cardStrokeDp ?: if (palette.isPixelWinter) 2 else 1)
+                put("pillStrokeDp", cfg?.pillStrokeDp ?: 1)
+                put("sheetStrokeDp", cfg?.sheetStrokeDp ?: if (palette.isPixelWinter) 2 else 1)
+                put("tileGapDp", cfg?.tileGapDp ?: 10)
+                put("sectionGapDp", cfg?.sectionGapDp ?: 14)
+                put("cardPaddingDp", cfg?.cardPaddingDp ?: 14)
+                put("rootPaddingHorizontalDp", cfg?.rootPaddingHorizontalDp ?: 18)
+                put("rowMinHeightDp", cfg?.rowMinHeightDp ?: 50)
+                put("tileColumns", cfg?.tileColumns ?: 2)
+                put("cardShadowOffsetDp", cfg?.cardShadowOffsetDp ?: if (palette.isPixelWinter) 2 else 0)
+                cfg?.cardShadowColor?.let { put("cardShadowColor", formatHexColor(it, includeAlpha = Color.alpha(it) != 255)) }
+                cfg?.cardHighlightColor?.let { put("cardHighlightColor", formatHexColor(it, includeAlpha = Color.alpha(it) != 255)) }
+                put("cardHighlightHeightDp", cfg?.cardHighlightHeightDp ?: if (palette.isPixelWinter) 1 else 0)
+                put("dividerThicknessPx", cfg?.dividerThicknessPx ?: 1)
+                put("fontFamily", cfg?.fontFamily ?: defaultFont)
+                put("titleSizeSp", (cfg?.titleSizeSp ?: 18.5f).toDouble())
+                put("tileTitleSizeSp", (cfg?.tileTitleSizeSp ?: 14f).toDouble())
+                put("rowTitleSizeSp", (cfg?.rowTitleSizeSp ?: 13.5f).toDouble())
+                put("summarySizeSp", (cfg?.summarySizeSp ?: 11.5f).toDouble())
+                put("indicatorShape", cfg?.indicatorShape ?: defaultInd)
+                put("showFooterHint", cfg?.showFooterHint ?: true)
+                put("showDividers", cfg?.showDividers ?: true)
+                put("showStatusDots", cfg?.showStatusDots ?: true)
+                put("showVersionBadge", cfg?.showVersionBadge ?: true)
+                cfg?.titleText?.let { put("titleText", it) }
+                cfg?.verBadgeText?.let { put("verBadgeText", it) }
+                put("order", JSONArray(cfg?.order ?: listOf("bookmarks", "tiles", "perf", "pip", "rows", "easter")))
+                put("hiddenSections", JSONArray(cfg?.hiddenSections?.toList() ?: emptyList<String>()))
+            }
+            val bd = palette.backdropConfig
+            val backdrop = JSONObject().apply {
+                put("type", bd?.type ?: when {
+                    palette.isInk -> "ink"
+                    palette.isPixelWinter -> "pixel_winter"
+                    else -> "none"
+                })
+                bd?.gradientStart?.let { put("gradientStart", formatHexColor(it, includeAlpha = Color.alpha(it) != 255)) }
+                bd?.gradientEnd?.let { put("gradientEnd", formatHexColor(it, includeAlpha = Color.alpha(it) != 255)) }
+                put("gradientAngle", bd?.gradientAngle ?: "top_bottom")
+                bd?.patternColor?.let { put("patternColor", formatHexColor(it, includeAlpha = Color.alpha(it) != 255)) }
+                put("patternOpacity", (bd?.patternOpacity ?: 0.25f).toDouble())
+                put("patternSpacingDp", bd?.patternSpacingDp ?: 18)
+                put("cornerText", bd?.cornerText ?: "")
+                bd?.cornerTextColor?.let { put("cornerTextColor", formatHexColor(it)) }
+                put("cornerTextOpacity", (bd?.cornerTextOpacity ?: 0.35f).toDouble())
+                bd?.bgImageBase64?.let { put("bgImageBase64", it) }
+                put("bgImageOpacity", (bd?.bgImageOpacity ?: 0.28f).toDouble())
+                put("bgImageScale", bd?.bgImageScale ?: "crop")
+            }
+            return JSONObject().apply {
+                put("name", name)
+                put("baseStyle", palette.style)
+                put("colors", colors)
+                put("layout", layout)
+                put("backdrop", backdrop)
+            }.toString(2)
         }
 
         fun forMode(isDark: Boolean, style: Int = STYLE_MATTE): ConsoleThemePalette {
@@ -478,7 +1206,6 @@ data class ConsoleThemePalette(
 
         private fun forInk(isDark: Boolean): ConsoleThemePalette {
             return if (isDark) {
-                // 砚夜墨 + 暗朱砂印泥点缀
                 ConsoleThemePalette(
                     style = STYLE_INK,
                     isDark = true,
@@ -503,7 +1230,6 @@ data class ConsoleThemePalette(
                     danger = 0xFFC86458.toInt()
                 )
             } else {
-                // 生宣米白 + 松烟浓墨 + 朱砂微印
                 ConsoleThemePalette(
                     style = STYLE_INK,
                     isDark = false,
@@ -532,7 +1258,6 @@ data class ConsoleThemePalette(
 
         private fun forPixelWinter(isDark: Boolean): ConsoleThemePalette {
             return if (isDark) {
-                // 雪夜木屋：深靛夜空 + 霜蓝硬边 + 窗内炉火暖琥珀点缀
                 ConsoleThemePalette(
                     style = STYLE_PIXEL_WINTER,
                     isDark = true,
@@ -559,7 +1284,6 @@ data class ConsoleThemePalette(
                     pixelHighlight = 0x2EFFFFFF
                 )
             } else {
-                // 雪原晴昼：霜雪灰蓝 + 深松蓝像素硬边 + 冬莓暖红点缀
                 ConsoleThemePalette(
                     style = STYLE_PIXEL_WINTER,
                     isDark = false,
