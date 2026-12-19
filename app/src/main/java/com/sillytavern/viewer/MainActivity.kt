@@ -85,6 +85,7 @@ import android.widget.LinearLayout
 import android.widget.ProgressBar
 import android.widget.RadioButton
 import android.widget.RadioGroup
+import android.widget.PopupMenu
 import android.widget.ScrollView
 import android.widget.SeekBar
 import android.widget.TextView
@@ -404,12 +405,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     )
 
     private var pendingThemeRebuildCallback: (() -> Unit)? = null
+    private var pendingImportReplaceSlotId: String? = null
+    private var pendingExportSlotId: String? = null
 
     private val themeJsonImportLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         val rebuild = pendingThemeRebuildCallback
+        val replaceSlotId = pendingImportReplaceSlotId
         pendingThemeRebuildCallback = null
+        pendingImportReplaceSlotId = null
         if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
         val uri = result.data?.data ?: return@registerForActivityResult
         try {
@@ -444,8 +449,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 Toast.makeText(this, "JSON 格式无效", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
-            prefs.edit().putString(KEY_IMPORTED_THEME_JSON, text).apply()
-            Toast.makeText(this, "已导入：${parsed.name}", Toast.LENGTH_SHORT).show()
+            if (replaceSlotId != null) {
+                val updated = ConsoleThemeStore.replaceSlotWithJson(this, prefs, replaceSlotId, text, parsed)
+                if (updated == null) {
+                    Toast.makeText(this, "替换失败", Toast.LENGTH_SHORT).show()
+                    return@registerForActivityResult
+                }
+                ConsoleThemeStore.setActiveSlot(prefs, updated.id)
+                Toast.makeText(this, "已替换：${updated.name}", Toast.LENGTH_SHORT).show()
+            } else {
+                val slots = ConsoleThemeStore.loadSlots(this, prefs)
+                val created = ConsoleThemeStore.createSlotFromJson(this, text, parsed)
+                if (created == null) {
+                    Toast.makeText(this, "保存失败", Toast.LENGTH_SHORT).show()
+                    return@registerForActivityResult
+                }
+                slots.add(created)
+                ConsoleThemeStore.saveSlots(prefs, slots)
+                ConsoleThemeStore.setActiveSlot(prefs, created.id)
+                Toast.makeText(this, "已导入：${created.name}", Toast.LENGTH_SHORT).show()
+            }
             rebuild?.invoke()
         } catch (_: Exception) {
             Toast.makeText(this, "导入失败", Toast.LENGTH_SHORT).show()
@@ -455,13 +478,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private val themeJsonExportLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
+        val targetSlotId = pendingExportSlotId
+        pendingExportSlotId = null
         if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
         val uri = result.data?.data ?: return@registerForActivityResult
         try {
-            val palette = getCurrentConsolePalette()
-            val exportName = getImportedTheme()?.name
-                ?: ConsoleThemePalette.styleDisplayName(getConsoleStyle())
-            val json = ConsoleThemePalette.exportThemeToJson(palette, exportName)
+            val slots = ConsoleThemeStore.loadSlots(this, prefs)
+            val targetSlot = if (targetSlotId != null) {
+                slots.firstOrNull { it.id == targetSlotId } ?: ConsoleThemeStore.resolveActiveSlot(prefs, slots)
+            } else {
+                ConsoleThemeStore.resolveActiveSlot(prefs, slots)
+            }
+            val rawSlotJson = ConsoleThemeStore.readSlotJson(this, targetSlot)
+            val json = if (rawSlotJson != null && targetSlotId != null) {
+                rawSlotJson
+            } else {
+                val palette = getCurrentConsolePalette()
+                ConsoleThemePalette.exportThemeToJson(palette, targetSlot.name)
+            }
             contentResolver.openOutputStream(uri)?.use { out ->
                 out.write(json.toByteArray(Charsets.UTF_8))
                 out.flush()
@@ -728,14 +762,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         return ContextThemeWrapper(this, getBottomSheetThemeResId())
     }
 
-    private fun getConsoleStyle(): Int {
-        return prefs.getInt(KEY_CONSOLE_STYLE, ConsoleThemePalette.STYLE_MATTE)
-            .coerceIn(ConsoleThemePalette.STYLE_MATTE, ConsoleThemePalette.STYLE_PIXEL_WINTER)
-    }
-
-    private fun getImportedTheme(): ImportedConsoleTheme? {
-        val raw = prefs.getString(KEY_IMPORTED_THEME_JSON, null) ?: return null
-        return ConsoleThemePalette.parseImportedThemeJson(raw)
+    private fun getActiveThemeSlot(): ConsoleThemeSlot {
+        val slots = ConsoleThemeStore.loadSlots(this, prefs)
+        return ConsoleThemeStore.resolveActiveSlot(prefs, slots)
     }
 
     private fun getCustomColorsJson(): JSONObject? {
@@ -749,18 +778,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun getCurrentConsolePalette(): ConsoleThemePalette {
-        val imported = getImportedTheme()
-        val effectiveStyle = imported?.baseStyle ?: getConsoleStyle()
-        var palette = ConsoleThemePalette.forMode(isEffectiveDarkMode(), effectiveStyle)
-        if (imported != null) {
-            palette = ConsoleThemePalette.applyColorOverrides(palette, imported.colors)
-            if (imported.layout != null || imported.backdrop != null) {
-                palette = palette.copy(
-                    layoutConfig = imported.layout,
-                    backdropConfig = imported.backdrop
-                )
-            }
-        }
+        val activeSlot = getActiveThemeSlot()
+        var palette = ConsoleThemeStore.buildPaletteForSlot(this, activeSlot, isEffectiveDarkMode())
         val customColors = getCustomColorsJson()
         if (customColors != null) {
             palette = ConsoleThemePalette.applyColorOverrides(palette, customColors)
@@ -3917,10 +3936,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         draftUrl: String? = null,
         draftLabel: String? = null,
         initialScrollY: Int = 0,
-        fixedEasterEggIndex: Int? = null
+        fixedEasterEggIndex: Int? = null,
+        advanceRotation: Boolean = true
     ) {
         if (settingsDialog?.isShowing == true || isFinishing || isDestroyed) return
 
+        if (advanceRotation) {
+            ConsoleThemeStore.advanceRotationIfNeeded(this, prefs)
+        }
         val palette = getCurrentConsolePalette()
         val sheetCtx = getBottomSheetContext()
         val dialogView = LayoutInflater.from(sheetCtx).inflate(R.layout.dialog_settings, null)
@@ -4537,9 +4560,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             tvPipKeepAliveStatus.setTextColor(if (pipOn) palette.accent else palette.textSecondary)
 
-            val imported = getImportedTheme()
-            tvRowAppearanceSummary.text = imported?.name
-                ?: ConsoleThemePalette.styleDisplayName(getConsoleStyle())
+            val activeSlot = getActiveThemeSlot()
+            val rotatingCount = ConsoleThemeStore.loadSlots(this@MainActivity, prefs).count { it.rotation }
+            val rotMark = if (ConsoleThemeStore.isRotationEnabled(prefs) && rotatingCount >= 2) " ⟳" else ""
+            tvRowAppearanceSummary.text = "${activeSlot.name}$rotMark"
 
             tvRowNotifySummary.text = if (!bgNotify) {
                 "已关闭（点此开启或配置通知方式与震动）"
@@ -4718,22 +4742,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 draftUrl = curDraftUrl,
                 draftLabel = curDraftLabel,
                 initialScrollY = savedScrollY,
-                fixedEasterEggIndex = currentEasterEggIdx
+                fixedEasterEggIndex = currentEasterEggIdx,
+                advanceRotation = false
             )
         }
 
         rowConsoleAppearance.setOnClickListener {
             showAppearancePickerDialog(
-                onSelectStyle = { selectedStyle ->
-                    prefs.edit()
-                        .putInt(KEY_CONSOLE_STYLE, selectedStyle)
-                        .remove(KEY_IMPORTED_THEME_JSON)
-                        .apply()
-                    Toast.makeText(
-                        this,
-                        ConsoleThemePalette.styleDisplayName(selectedStyle),
-                        Toast.LENGTH_SHORT
-                    ).show()
+                onSelectSlot = { slot ->
+                    ConsoleThemeStore.setActiveSlot(prefs, slot.id)
+                    Toast.makeText(this, slot.name, Toast.LENGTH_SHORT).show()
                     rebuildSettingsSheet()
                 },
                 onNeedRebuild = { rebuildSettingsSheet() }
@@ -5530,9 +5548,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.4.1" } ?: "1.4.1"
+            info.versionName?.trim()?.ifEmpty { "1.5.0" } ?: "1.5.0"
         } catch (_: Exception) {
-            "1.4.1"
+            "1.5.0"
         }
     }
 
@@ -6466,166 +6484,50 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    @SuppressLint("ClickableViewAccessibility")
     private fun showAppearancePickerDialog(
-        onSelectStyle: (Int) -> Unit,
+        onSelectSlot: (ConsoleThemeSlot) -> Unit,
         onNeedRebuild: () -> Unit
     ) {
         if (isFinishing || isDestroyed) return
         activeSubConsoleDialog?.dismiss()
-        val isDark = isEffectiveDarkMode()
-        val currentStyle = getConsoleStyle()
-        val importedTheme = getImportedTheme()
+        val slots = ConsoleThemeStore.loadSlots(this, prefs)
+        val activeSlot = ConsoleThemeStore.resolveActiveSlot(prefs, slots)
         val activePalette = getCurrentConsolePalette()
         val density = resources.displayMetrics.density
         val themedCtx = getThemedDialogContext()
 
-        val container = LinearLayout(themedCtx).apply {
+        val rootContainer = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(dp(18), dp(12), dp(18), dp(6))
+            setPadding(dp(16), dp(8), dp(16), dp(4))
         }
 
-        val styles = intArrayOf(
-            ConsoleThemePalette.STYLE_MATTE,
-            ConsoleThemePalette.STYLE_INK,
-            ConsoleThemePalette.STYLE_PIXEL_WINTER
-        )
+        val scrollWrap = ScrollView(themedCtx).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                0,
+                1f
+            )
+        }
+        val listContainer = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(0, dp(4), 0, dp(4))
+        }
+        scrollWrap.addView(listContainer)
 
         var pickerDialog: AlertDialog? = null
-        styles.forEachIndexed { idx, styleId ->
-            val previewPal = ConsoleThemePalette.forMode(isDark, styleId)
-            val isSelected = importedTheme == null && styleId == currentStyle
+        var swRotation: SwitchCompat? = null
 
-            val row = LinearLayout(themedCtx).apply {
-                orientation = LinearLayout.HORIZONTAL
-                gravity = Gravity.CENTER_VERTICAL
-                isClickable = true
-                isFocusable = true
-                setPadding(dp(12), dp(11), dp(12), dp(11))
-                background = previewPal.roundedCard(
-                    fillColor = if (isSelected) previewPal.surfaceTileActive else previewPal.surfaceTile,
-                    strokeColor = if (isSelected) previewPal.borderActive else previewPal.borderSubtle,
-                    strokePx = if (previewPal.isPixelWinter) dp(2) else dp(1),
-                    radiusPx = dpF(12),
-                    density = density
-                )
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    if (idx > 0) topMargin = dp(8)
-                }
-            }
-
-            val swatch = FrameLayout(themedCtx).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(44), dp(30)).apply {
-                    marginEnd = dp(12)
-                }
-                background = previewPal.pillCard(
-                    fillColor = previewPal.surfaceBase,
-                    strokeColor = previewPal.borderActive,
-                    strokePx = dp(1),
-                    radiusPx = dpF(7),
-                    density = density
-                )
-            }
-            val innerBlock = View(themedCtx).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(22), dp(13)).apply {
-                    gravity = Gravity.BOTTOM or Gravity.START
-                    marginStart = dp(5)
-                    bottomMargin = dp(5)
-                }
-                background = previewPal.pillCard(
-                    fillColor = previewPal.surfaceTile,
-                    strokeColor = previewPal.borderSubtle,
-                    strokePx = dp(1),
-                    radiusPx = dpF(3),
-                    density = density
-                )
-            }
-            val accentDot = View(themedCtx).apply {
-                layoutParams = FrameLayout.LayoutParams(dp(7), dp(7)).apply {
-                    gravity = Gravity.TOP or Gravity.END
-                    topMargin = dp(5)
-                    marginEnd = dp(5)
-                }
-                background = previewPal.indicatorDot(previewPal.accent)
-            }
-            swatch.addView(innerBlock)
-            swatch.addView(accentDot)
-
-            val tvTitle = TextView(themedCtx).apply {
-                text = ConsoleThemePalette.styleDisplayName(styleId)
-                textSize = 14.5f
-                typeface = Typeface.create(previewPal.fontFamilyTypeface(), Typeface.BOLD)
-                setTextColor(previewPal.textPrimary)
-                maxLines = 1
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
-            }
-
-            val dotSelected = View(themedCtx).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(8), dp(8)).apply {
-                    marginEnd = dp(4)
-                }
-                background = previewPal.indicatorDot(
-                    if (isSelected) previewPal.accent else Color.TRANSPARENT
-                )
-            }
-
-            row.addView(swatch)
-            row.addView(tvTitle)
-            row.addView(dotSelected)
-            row.setOnClickListener {
-                pickerDialog?.dismiss()
-                if (!isSelected) {
-                    onSelectStyle(styleId)
-                }
-            }
-            container.addView(row)
+        fun updateRotationSwitchLabel() {
+            val count = slots.count { it.rotation }
+            swRotation?.text = if (count > 0) "轮换 ($count)" else "轮换"
         }
 
-        val divider = View(themedCtx).apply {
-            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
-                topMargin = dp(12)
-                bottomMargin = dp(10)
-            }
-            setBackgroundColor(activePalette.divider)
-        }
-        container.addView(divider)
-
-        fun makeActionRow(label: String, isAccent: Boolean = false, onClick: () -> Unit): TextView {
-            return TextView(themedCtx).apply {
-                text = label
-                textSize = 13.5f
-                gravity = Gravity.CENTER_VERTICAL
-                isClickable = true
-                isFocusable = true
-                setPadding(dp(12), dp(11), dp(12), dp(11))
-                setTextColor(if (isAccent) activePalette.accent else activePalette.textPrimary)
-                background = activePalette.pillCard(
-                    fillColor = activePalette.surfaceTile,
-                    strokeColor = activePalette.borderSubtle,
-                    strokePx = dp(1),
-                    radiusPx = dpF(10),
-                    density = density
-                )
-                layoutParams = LinearLayout.LayoutParams(
-                    ViewGroup.LayoutParams.MATCH_PARENT,
-                    ViewGroup.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = dp(8)
-                }
-                setOnClickListener { onClick() }
-            }
-        }
-
-        container.addView(makeActionRow("颜色自定义") {
-            pickerDialog?.dismiss()
-            showCustomColorsDialog(onChanged = onNeedRebuild)
-        })
-        container.addView(makeActionRow("导入 JSON") {
-            pickerDialog?.dismiss()
+        fun launchImportPicker(replaceSlotId: String?) {
             try {
                 pendingThemeRebuildCallback = onNeedRebuild
+                pendingImportReplaceSlotId = replaceSlotId
                 val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "*/*"
@@ -6638,33 +6540,359 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 themeJsonImportLauncher.launch(intent)
             } catch (_: Exception) {
                 pendingThemeRebuildCallback = null
+                pendingImportReplaceSlotId = null
                 Toast.makeText(this, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
             }
-        })
-        container.addView(makeActionRow("导出 JSON") {
+        }
+
+        fun launchExportPicker(slotId: String?, fileName: String) {
             try {
+                pendingExportSlotId = slotId
+                val safeName = fileName.replace(Regex("""[\\/:*?"<>|]"""), "_")
                 val intent = Intent(Intent.ACTION_CREATE_DOCUMENT).apply {
                     addCategory(Intent.CATEGORY_OPENABLE)
                     type = "application/json"
-                    putExtra(Intent.EXTRA_TITLE, "console_theme.json")
+                    putExtra(Intent.EXTRA_TITLE, "$safeName.json")
                 }
                 suppressNextAutoPipBriefly()
                 themeJsonExportLauncher.launch(intent)
             } catch (_: Exception) {
+                pendingExportSlotId = null
                 Toast.makeText(this, "无法打开保存选择器", Toast.LENGTH_SHORT).show()
             }
-        })
-        if (importedTheme != null) {
-            container.addView(makeActionRow("清除导入外观", isAccent = true) {
-                prefs.edit().remove(KEY_IMPORTED_THEME_JSON).apply()
-                pickerDialog?.dismiss()
-                onNeedRebuild()
-            })
         }
+
+        val rowGapPx = dp(7)
+        lateinit var renderRows: () -> Unit
+        renderRows = {
+            listContainer.removeAllViews()
+            slots.forEachIndexed { _, slot ->
+                val isSelected = slot.id == activeSlot.id
+                val row = LinearLayout(themedCtx).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    isClickable = true
+                    isFocusable = true
+                    setPadding(dp(4), dp(8), dp(6), dp(8))
+                    background = activePalette.roundedCard(
+                        fillColor = if (isSelected) activePalette.surfaceTileActive else activePalette.surfaceTile,
+                        strokeColor = if (isSelected) activePalette.borderActive else activePalette.borderSubtle,
+                        strokePx = dp(1),
+                        radiusPx = dpF(10),
+                        density = density
+                    )
+                    layoutParams = LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT,
+                        ViewGroup.LayoutParams.WRAP_CONTENT
+                    ).apply {
+                        bottomMargin = rowGapPx
+                    }
+                }
+
+                // 拖动排序把手
+                val dragHandle = TextView(themedCtx).apply {
+                    text = "≡"
+                    textSize = 17f
+                    gravity = Gravity.CENTER
+                    setTextColor(activePalette.textSecondary)
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(34))
+                }
+                var dragStartRawY = 0f
+                var dragIndex = -1
+                dragHandle.setOnTouchListener { _, event ->
+                    when (event.actionMasked) {
+                        MotionEvent.ACTION_DOWN -> {
+                            dragIndex = listContainer.indexOfChild(row)
+                            if (dragIndex < 0) return@setOnTouchListener false
+                            dragStartRawY = event.rawY
+                            scrollWrap.requestDisallowInterceptTouchEvent(true)
+                            row.elevation = dpF(6)
+                            row.alpha = 0.90f
+                            true
+                        }
+                        MotionEvent.ACTION_MOVE -> {
+                            if (dragIndex < 0) return@setOnTouchListener false
+                            val dy = event.rawY - dragStartRawY
+                            row.translationY = dy
+                            if (dragIndex < listContainer.childCount - 1) {
+                                val nextView = listContainer.getChildAt(dragIndex + 1)
+                                val threshold = (nextView.height + rowGapPx) * 0.52f
+                                if (dy > threshold && threshold > 0f) {
+                                    val movedSlot = slots.removeAt(dragIndex)
+                                    slots.add(dragIndex + 1, movedSlot)
+                                    listContainer.removeViewAt(dragIndex)
+                                    listContainer.addView(row, dragIndex + 1)
+                                    dragIndex++
+                                    dragStartRawY += nextView.height + rowGapPx
+                                    row.translationY = event.rawY - dragStartRawY
+                                }
+                            }
+                            if (dragIndex > 0) {
+                                val prevView = listContainer.getChildAt(dragIndex - 1)
+                                val threshold = (prevView.height + rowGapPx) * 0.52f
+                                if (dy < -threshold && threshold > 0f) {
+                                    val movedSlot = slots.removeAt(dragIndex)
+                                    slots.add(dragIndex - 1, movedSlot)
+                                    listContainer.removeViewAt(dragIndex)
+                                    listContainer.addView(row, dragIndex - 1)
+                                    dragIndex--
+                                    dragStartRawY -= prevView.height + rowGapPx
+                                    row.translationY = event.rawY - dragStartRawY
+                                }
+                            }
+                            true
+                        }
+                        MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                            scrollWrap.requestDisallowInterceptTouchEvent(false)
+                            row.translationY = 0f
+                            row.elevation = 0f
+                            row.alpha = 1f
+                            dragIndex = -1
+                            ConsoleThemeStore.saveSlots(prefs, slots)
+                            true
+                        }
+                        else -> false
+                    }
+                }
+
+                // 缩略色卡
+                val swatch = FrameLayout(themedCtx).apply {
+                    layoutParams = LinearLayout.LayoutParams(dp(40), dp(28)).apply {
+                        marginEnd = dp(10)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dpF(if (slot.baseStyle == ConsoleThemePalette.STYLE_PIXEL_WINTER && slot.dynamicBase) 0 else 5)
+                        setColor(slot.previewBase)
+                        setStroke(dp(1), slot.previewAccent)
+                    }
+                }
+                val innerBlock = View(themedCtx).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(20), dp(12)).apply {
+                        gravity = Gravity.BOTTOM or Gravity.START
+                        marginStart = dp(4)
+                        bottomMargin = dp(4)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = GradientDrawable.RECTANGLE
+                        cornerRadius = dpF(if (slot.baseStyle == ConsoleThemePalette.STYLE_PIXEL_WINTER && slot.dynamicBase) 0 else 2)
+                        setColor(slot.previewTile)
+                    }
+                }
+                val accentDot = View(themedCtx).apply {
+                    layoutParams = FrameLayout.LayoutParams(dp(6), dp(6)).apply {
+                        gravity = Gravity.TOP or Gravity.END
+                        topMargin = dp(4)
+                        marginEnd = dp(4)
+                    }
+                    background = GradientDrawable().apply {
+                        shape = if (slot.baseStyle == ConsoleThemePalette.STYLE_PIXEL_WINTER && slot.dynamicBase) {
+                            GradientDrawable.RECTANGLE
+                        } else {
+                            GradientDrawable.OVAL
+                        }
+                        setColor(slot.previewAccent)
+                    }
+                }
+                swatch.addView(innerBlock)
+                swatch.addView(accentDot)
+
+                val tvTitle = TextView(themedCtx).apply {
+                    text = slot.name
+                    textSize = 14f
+                    setTextColor(activePalette.textPrimary)
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                }
+
+                // 轮换参与按钮
+                val btnRot = TextView(themedCtx).apply {
+                    text = "⟳"
+                    textSize = 14f
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    layoutParams = LinearLayout.LayoutParams(dp(30), dp(30)).apply {
+                        marginEnd = dp(2)
+                    }
+                    fun syncRotStyle() {
+                        val idx = slots.indexOfFirst { it.id == slot.id }
+                        val checked = if (idx >= 0) slots[idx].rotation else false
+                        setTextColor(if (checked) activePalette.accent else activePalette.textSecondary)
+                        alpha = if (checked) 1f else 0.4f
+                    }
+                    syncRotStyle()
+                    setOnClickListener {
+                        val idx = slots.indexOfFirst { it.id == slot.id }
+                        if (idx >= 0) {
+                            val updated = slots[idx].copy(rotation = !slots[idx].rotation)
+                            slots[idx] = updated
+                            ConsoleThemeStore.saveSlots(prefs, slots)
+                            syncRotStyle()
+                            updateRotationSwitchLabel()
+                        }
+                    }
+                }
+
+                // 更多操作（替换 / 导出 / 删除）
+                val btnMore = TextView(themedCtx).apply {
+                    text = "⋮"
+                    textSize = 16f
+                    gravity = Gravity.CENTER
+                    isClickable = true
+                    isFocusable = true
+                    setTextColor(activePalette.textSecondary)
+                    layoutParams = LinearLayout.LayoutParams(dp(28), dp(32))
+                    setOnClickListener { anchor ->
+                        val menu = PopupMenu(themedCtx, anchor)
+                        menu.menu.add(0, 1, 0, "替换 (JSON)")
+                        menu.menu.add(0, 2, 1, "导出 JSON")
+                        menu.menu.add(0, 3, 2, "删除")
+                        menu.setOnMenuItemClickListener { item ->
+                            when (item.itemId) {
+                                1 -> {
+                                    pickerDialog?.dismiss()
+                                    launchImportPicker(replaceSlotId = slot.id)
+                                    true
+                                }
+                                2 -> {
+                                    launchExportPicker(slotId = slot.id, fileName = slot.name)
+                                    true
+                                }
+                                3 -> {
+                                    if (slots.size <= 1) {
+                                        Toast.makeText(this@MainActivity, "至少保留一个外观", Toast.LENGTH_SHORT).show()
+                                    } else {
+                                        val wasActive = slot.id == ConsoleThemeStore.resolveActiveSlot(prefs, slots).id
+                                        ConsoleThemeStore.deleteSlot(this@MainActivity, prefs, slot.id)
+                                        slots.clear()
+                                        slots.addAll(ConsoleThemeStore.loadSlots(this@MainActivity, prefs))
+                                        updateRotationSwitchLabel()
+                                        if (wasActive) {
+                                            pickerDialog?.dismiss()
+                                            onNeedRebuild()
+                                        } else {
+                                            renderRows()
+                                        }
+                                    }
+                                    true
+                                }
+                                else -> false
+                            }
+                        }
+                        menu.show()
+                    }
+                }
+
+                row.addView(dragHandle)
+                row.addView(swatch)
+                row.addView(tvTitle)
+                row.addView(btnRot)
+                row.addView(btnMore)
+                row.setOnClickListener {
+                    pickerDialog?.dismiss()
+                    if (!isSelected) {
+                        onSelectSlot(slot)
+                    }
+                }
+                listContainer.addView(row)
+            }
+        }
+        renderRows()
+
+        // 控制区域固定在滚动列表下方
+        val maxListHeight = (resources.displayMetrics.heightPixels * 0.42f).toInt().coerceAtLeast(dp(180))
+        scrollWrap.layoutParams = LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            if (slots.size > 5) maxListHeight else ViewGroup.LayoutParams.WRAP_CONTENT
+        )
+        rootContainer.addView(scrollWrap)
+
+        val divider = View(themedCtx).apply {
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1).apply {
+                topMargin = dp(8)
+                bottomMargin = dp(8)
+            }
+            setBackgroundColor(activePalette.divider)
+        }
+        rootContainer.addView(divider)
+
+        val rotSwitch = SwitchCompat(themedCtx).apply {
+            isChecked = ConsoleThemeStore.isRotationEnabled(prefs)
+            textSize = 13.5f
+            setPadding(dp(4), dp(2), dp(4), dp(8))
+            setOnCheckedChangeListener { _, checked ->
+                ConsoleThemeStore.setRotationEnabled(prefs, checked)
+            }
+        }
+        swRotation = rotSwitch
+        updateRotationSwitchLabel()
+        rootContainer.addView(rotSwitch)
+
+        fun makeActionRow(label: String, onClick: () -> Unit): TextView {
+            return TextView(themedCtx).apply {
+                text = label
+                textSize = 13.5f
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(10), dp(9), dp(10), dp(9))
+                setTextColor(activePalette.textPrimary)
+                background = activePalette.pillCard(
+                    fillColor = activePalette.surfaceTile,
+                    strokeColor = activePalette.borderSubtle,
+                    strokePx = dp(1),
+                    radiusPx = dpF(10),
+                    density = density
+                )
+                setOnClickListener { onClick() }
+            }
+        }
+
+        val btnRow = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply {
+                bottomMargin = dp(6)
+            }
+        }
+        btnRow.addView(
+            makeActionRow("颜色自定义") {
+                pickerDialog?.dismiss()
+                showCustomColorsDialog(onChanged = onNeedRebuild)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
+                    marginEnd = dp(8)
+                }
+            }
+        )
+        btnRow.addView(
+            makeActionRow("导入 JSON") {
+                pickerDialog?.dismiss()
+                launchImportPicker(replaceSlotId = null)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+        )
+        rootContainer.addView(btnRow)
 
         val dlg = newThemedAlertDialogBuilder()
             .setTitle("外观风格")
-            .setView(container)
+            .setView(rootContainer)
+            .setNeutralButton("恢复默认") { _, _ ->
+                newThemedAlertDialogBuilder()
+                    .setTitle("恢复默认外观")
+                    .setMessage("确定恢复为默认的 4 个外观栏位吗？")
+                    .setPositiveButton("确定") { _, _ ->
+                        ConsoleThemeStore.resetToDefaults(this, prefs)
+                        onNeedRebuild()
+                    }
+                    .setNegativeButton("取消", null)
+                    .show()
+            }
             .setNegativeButton("关闭", null)
             .create()
         pickerDialog = dlg

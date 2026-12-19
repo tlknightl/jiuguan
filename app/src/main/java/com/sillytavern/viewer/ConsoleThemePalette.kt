@@ -75,13 +75,43 @@ data class ConsoleLayoutConfig(
     val verBadgeText: String? = null
 )
 
+data class ImportedThemeVariant(
+    val colors: JSONObject?,
+    val backdrop: ConsoleBackdropConfig?
+)
+
 data class ImportedConsoleTheme(
     val name: String,
     val baseStyle: Int?,
     val colors: JSONObject?,
     val layout: ConsoleLayoutConfig?,
-    val backdrop: ConsoleBackdropConfig?
-)
+    val backdrop: ConsoleBackdropConfig?,
+    val darkVariant: ImportedThemeVariant? = null,
+    val lightVariant: ImportedThemeVariant? = null
+) {
+    fun colorsForMode(isDark: Boolean): JSONObject? {
+        val variantColors = if (isDark) darkVariant?.colors else lightVariant?.colors
+        if (variantColors == null) return colors
+        if (colors == null) return variantColors
+        val merged = JSONObject()
+        val baseKeys = colors.keys()
+        while (baseKeys.hasNext()) {
+            val k = baseKeys.next()
+            merged.put(k, colors.opt(k))
+        }
+        val varKeys = variantColors.keys()
+        while (varKeys.hasNext()) {
+            val k = varKeys.next()
+            merged.put(k, variantColors.opt(k))
+        }
+        return merged
+    }
+
+    fun backdropForMode(isDark: Boolean): ConsoleBackdropConfig? {
+        val variantBd = if (isDark) darkVariant?.backdrop else lightVariant?.backdrop
+        return variantBd ?: backdrop
+    }
+}
 
 data class ConsoleThemePalette(
     val style: Int,
@@ -1007,7 +1037,8 @@ data class ConsoleThemePalette(
                 )
             }
 
-            val backdropConfig = root.optJSONObject("backdrop")?.let { bd ->
+            fun parseBackdropObject(bd: JSONObject?): ConsoleBackdropConfig? {
+                if (bd == null) return null
                 val rawType = bd.optString("type", "auto").trim().lowercase()
                 val validType = if (rawType in setOf("auto", "none", "ink", "pixel_winter", "dots", "grid", "scanlines", "gradient")) {
                     rawType
@@ -1022,7 +1053,7 @@ data class ConsoleThemePalette(
                 }
                 val rawScale = bd.optString("bgImageScale", "crop").trim().lowercase()
                 val validScale = if (rawScale == "fit") "fit" else "crop"
-                ConsoleBackdropConfig(
+                return ConsoleBackdropConfig(
                     type = validType,
                     gradientStart = parseHexColor(bd.optString("gradientStart", "")),
                     gradientEnd = parseHexColor(bd.optString("gradientEnd", "")),
@@ -1039,10 +1070,23 @@ data class ConsoleThemePalette(
                 )
             }
 
-            if (colorsObj == null && layoutConfig == null && backdropConfig == null && baseStyle == null) {
+            fun parseVariantObject(vo: JSONObject?): ImportedThemeVariant? {
+                if (vo == null) return null
+                val vc = vo.optJSONObject("colors")
+                val vb = parseBackdropObject(vo.optJSONObject("backdrop"))
+                return if (vc != null || vb != null) ImportedThemeVariant(vc, vb) else null
+            }
+
+            val backdropConfig = parseBackdropObject(root.optJSONObject("backdrop"))
+            val darkVariant = parseVariantObject(root.optJSONObject("dark"))
+            val lightVariant = parseVariantObject(root.optJSONObject("light"))
+
+            if (colorsObj == null && layoutConfig == null && backdropConfig == null &&
+                darkVariant == null && lightVariant == null && baseStyle == null
+            ) {
                 return null
             }
-            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig)
+            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig, darkVariant, lightVariant)
         }
 
         fun exportThemeToJson(palette: ConsoleThemePalette, name: String): String {
