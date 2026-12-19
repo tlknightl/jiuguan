@@ -804,9 +804,9 @@
                     android:layout_marginStart="44dp"
                     android:layout_marginEnd="14dp" />
 
-                <!-- 4. 后台无限制与电池白名单 -->
+                <!-- 4. 外观风格（极简哑光 / 水墨风 / 像素冬日） -->
                 <LinearLayout
-                    android:id="@+id/rowBatteryPerfSettings"
+                    android:id="@+id/rowConsoleAppearance"
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:clickable="true"
@@ -820,10 +820,10 @@
                     android:paddingBottom="10dp">
 
                     <ImageView
-                        android:id="@+id/ivRowBatteryPerf"
+                        android:id="@+id/ivRowAppearance"
                         android:layout_width="18dp"
                         android:layout_height="18dp"
-                        android:src="@drawable/ic_console_bg" />
+                        android:src="@drawable/ic_console_theme_style" />
 
                     <LinearLayout
                         android:layout_width="0dp"
@@ -833,26 +833,26 @@
                         android:orientation="vertical">
 
                         <TextView
-                            android:id="@+id/tvRowBatteryPerfTitle"
+                            android:id="@+id/tvRowAppearanceTitle"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:maxLines="1"
-                            android:text="后台无限制与电池白名单"
+                            android:text="外观风格"
                             android:textSize="13.5sp" />
 
                         <TextView
-                            android:id="@+id/tvRowBatteryPerfSummary"
+                            android:id="@+id/tvRowAppearanceSummary"
                             android:layout_width="match_parent"
                             android:layout_height="wrap_content"
                             android:layout_marginTop="1dp"
                             android:ellipsize="end"
                             android:maxLines="1"
-                            android:text="建议设为无限制并开启自启动"
+                            android:text="极简哑光 · 深色"
                             android:textSize="11.5sp" />
                     </LinearLayout>
 
                     <ImageView
-                        android:id="@+id/ivChevronBatteryPerf"
+                        android:id="@+id/ivChevronAppearance"
                         android:layout_width="16dp"
                         android:layout_height="16dp"
                         android:src="@drawable/ic_console_chevron" />

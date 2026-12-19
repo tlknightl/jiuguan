@@ -18,6 +18,7 @@ import android.content.SharedPreferences
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.Color
+import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.hardware.Sensor
@@ -139,8 +140,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_PIP_AUTO_BY_PERF = "pip_auto_by_perf"
         private const val KEY_PIP_USER_OPT_OUT = "pip_user_opt_out"
 
-        // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）
+        // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）与外观风格（0=极简哑光，1=水墨风，2=像素冬日）
         private const val KEY_THEME_MODE = "ui_theme_mode"
+        private const val KEY_CONSOLE_STYLE = "console_style"
         private const val THEME_FOLLOW_SYSTEM = 0
         private const val THEME_LIGHT = 1
         private const val THEME_DARK = 2
@@ -655,8 +657,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         return ContextThemeWrapper(this, getBottomSheetThemeResId())
     }
 
+    private fun getConsoleStyle(): Int {
+        return prefs.getInt(KEY_CONSOLE_STYLE, ConsoleThemePalette.STYLE_MATTE)
+            .coerceIn(ConsoleThemePalette.STYLE_MATTE, ConsoleThemePalette.STYLE_PIXEL_WINTER)
+    }
+
     private fun getCurrentConsolePalette(): ConsoleThemePalette {
-        return ConsoleThemePalette.forMode(isEffectiveDarkMode())
+        return ConsoleThemePalette.forMode(isEffectiveDarkMode(), getConsoleStyle())
+    }
+
+    private fun applyConsoleTypography(root: View, palette: ConsoleThemePalette, vararg skipIds: Int) {
+        val targetFamily = when {
+            palette.isInk -> Typeface.SERIF
+            palette.isPixelWinter -> Typeface.MONOSPACE
+            else -> Typeface.SANS_SERIF
+        }
+        fun walk(v: View) {
+            if (v.id != View.NO_ID && skipIds.contains(v.id)) return
+            if (v is TextView) {
+                val existingStyle = v.typeface?.style ?: Typeface.NORMAL
+                v.typeface = Typeface.create(targetFamily, existingStyle)
+            } else if (v is ViewGroup) {
+                for (i in 0 until v.childCount) {
+                    walk(v.getChildAt(i))
+                }
+            }
+        }
+        walk(root)
     }
 
     private fun newThemedAlertDialogBuilder(): AlertDialog.Builder {
@@ -3883,11 +3910,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val ivChevronTrigger = dialogView.findViewById<ImageView>(R.id.ivChevronTrigger)
         val divRow3 = dialogView.findViewById<View>(R.id.divRow3)
 
-        val rowBatteryPerfSettings = dialogView.findViewById<LinearLayout>(R.id.rowBatteryPerfSettings)
-        val ivRowBatteryPerf = dialogView.findViewById<ImageView>(R.id.ivRowBatteryPerf)
-        val tvRowBatteryPerfTitle = dialogView.findViewById<TextView>(R.id.tvRowBatteryPerfTitle)
-        val tvRowBatteryPerfSummary = dialogView.findViewById<TextView>(R.id.tvRowBatteryPerfSummary)
-        val ivChevronBatteryPerf = dialogView.findViewById<ImageView>(R.id.ivChevronBatteryPerf)
+        val rowConsoleAppearance = dialogView.findViewById<LinearLayout>(R.id.rowConsoleAppearance)
+        val ivRowAppearance = dialogView.findViewById<ImageView>(R.id.ivRowAppearance)
+        val tvRowAppearanceTitle = dialogView.findViewById<TextView>(R.id.tvRowAppearanceTitle)
+        val tvRowAppearanceSummary = dialogView.findViewById<TextView>(R.id.tvRowAppearanceSummary)
+        val ivChevronAppearance = dialogView.findViewById<ImageView>(R.id.ivChevronAppearance)
         val divRow4 = dialogView.findViewById<View>(R.id.divRow4)
 
         val rowUpdateSettings = dialogView.findViewById<LinearLayout>(R.id.rowUpdateSettings)
@@ -3900,30 +3927,38 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val divEasterEgg = dialogView.findViewById<View>(R.id.divEasterEgg)
         val tvConsoleEasterEgg = dialogView.findViewById<TextView>(R.id.tvConsoleEasterEgg)
 
-        // 1. 统一着色与线条边框
-        layoutSettingsRoot.background = palette.topSheetBackground(dpF(20), dp(1))
+        // 1. 统一着色、外观边框、背景肌理与字体气质
+        val cardStrokePx = if (palette.isPixelWinter) dp(2) else dp(1)
+        val pillStrokePx = dp(1)
+        layoutSettingsRoot.background = palette.topSheetBackground(
+            topRadiusPx = dpF(20),
+            strokePx = cardStrokePx,
+            density = resources.displayMetrics.density
+        )
         tvConsoleTitle.setTextColor(palette.textPrimary)
         tvConsoleVerBadge.text = "v${getCurrentAppVersionName()}"
-        tvConsoleVerBadge.setTextColor(palette.textSecondary)
-        tvConsoleVerBadge.background = palette.roundedCard(
+        tvConsoleVerBadge.setTextColor(
+            if (palette.isInk || palette.isPixelWinter) palette.accent else palette.textSecondary
+        )
+        tvConsoleVerBadge.background = palette.badgeDrawable(
             fillColor = palette.surfacePill,
             strokeColor = palette.borderSubtle,
             strokePx = dp(1),
             radiusPx = dpF(10)
         )
 
-        btnConsoleRefresh.background = palette.roundedCard(
+        btnConsoleRefresh.background = palette.pillCard(
             fillColor = palette.surfacePill,
             strokeColor = palette.borderSubtle,
-            strokePx = dp(1),
+            strokePx = pillStrokePx,
             radiusPx = dpF(17)
         )
         ivConsoleRefresh.setColorFilter(palette.textPrimary)
 
-        btnToggleTheme.background = palette.roundedCard(
+        btnToggleTheme.background = palette.pillCard(
             fillColor = palette.surfacePill,
             strokeColor = palette.borderSubtle,
-            strokePx = dp(1),
+            strokePx = pillStrokePx,
             radiusPx = dpF(17)
         )
         ivToggleTheme.setImageResource(
@@ -3931,10 +3966,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         )
         ivToggleTheme.setColorFilter(palette.textPrimary)
 
-        btnConsoleClose.background = palette.roundedCard(
+        btnConsoleClose.background = palette.pillCard(
             fillColor = palette.surfacePill,
             strokeColor = palette.borderSubtle,
-            strokePx = dp(1),
+            strokePx = pillStrokePx,
             radiusPx = dpF(17)
         )
         ivConsoleClose.setColorFilter(palette.textPrimary)
@@ -3942,7 +3977,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         cardConsoleRows.background = palette.roundedCard(
             fillColor = palette.surfaceTile,
             strokeColor = palette.borderSubtle,
-            strokePx = dp(1),
+            strokePx = cardStrokePx,
             radiusPx = dpF(14)
         )
         divRow1.setBackgroundColor(palette.divider)
@@ -3950,16 +3985,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         divRow3.setBackgroundColor(palette.divider)
         divRow4.setBackgroundColor(palette.divider)
 
-        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowBatteryPerf, ivRowUpdate).forEach {
+        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowAppearance, ivRowUpdate).forEach {
             it.setColorFilter(palette.textSecondary)
         }
-        listOf(ivChevronNotify, ivChevronDisplay, ivChevronTrigger, ivChevronBatteryPerf, ivChevronUpdate).forEach {
+        if (palette.isInk || palette.isPixelWinter) {
+            ivRowAppearance.setColorFilter(palette.accent)
+        }
+        listOf(ivChevronNotify, ivChevronDisplay, ivChevronTrigger, ivChevronAppearance, ivChevronUpdate).forEach {
             it.setColorFilter(palette.textSecondary)
         }
-        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowBatteryPerfTitle, tvRowUpdateTitle).forEach {
+        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowAppearanceTitle, tvRowUpdateTitle).forEach {
             it.setTextColor(palette.textPrimary)
         }
-        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowBatteryPerfSummary, tvRowUpdateVersion).forEach {
+        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary, tvRowUpdateVersion).forEach {
             it.setTextColor(palette.textSecondary)
         }
         tvConsoleFooterHint.setTextColor(palette.textSecondary)
@@ -3978,13 +4016,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         layoutFirstLaunchBox.background = palette.roundedCard(
             fillColor = palette.surfaceTile,
             strokeColor = palette.borderSubtle,
-            strokePx = dp(1),
+            strokePx = cardStrokePx,
             radiusPx = dpF(14)
         )
         tvFirstLaunchTitle.setTextColor(palette.textPrimary)
         tvFirstLaunchHint.setTextColor(palette.textSecondary)
         listOf(etFirstBookmarkLabel, etServerUrl).forEach { et ->
-            et.background = palette.roundedCard(
+            et.background = palette.pillCard(
                 fillColor = palette.surfaceInput,
                 strokeColor = palette.borderSubtle,
                 strokePx = dp(1),
@@ -3995,11 +4033,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         btnFirstLaunchConnect.background = palette.roundedCard(
             fillColor = palette.btnPrimaryBg,
-            strokeColor = palette.btnPrimaryBg,
-            strokePx = 0,
+            strokeColor = if (palette.isPixelWinter) palette.borderActive else palette.btnPrimaryBg,
+            strokePx = if (palette.isPixelWinter) dp(1) else 0,
             radiusPx = dpF(10)
         )
         btnFirstLaunchConnect.setTextColor(palette.btnPrimaryText)
+        applyConsoleTypography(layoutSettingsRoot, palette, R.id.tvConsoleEasterEgg, R.id.tvCurrentSiteUrl)
 
         val createdDialog = AppCompatDialog(sheetCtx, getBottomSheetThemeResId())
         createdDialog.setContentView(dialogView)
@@ -4018,15 +4057,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             tile.background = palette.roundedCard(
                 fillColor = if (enabled) palette.surfaceTileActive else palette.surfaceTile,
                 strokeColor = if (enabled) palette.borderActive else palette.borderSubtle,
-                strokePx = dp(1),
+                strokePx = cardStrokePx,
                 radiusPx = dpF(14)
             )
             icon.setColorFilter(if (enabled) palette.accent else palette.textSecondary)
             title.setTextColor(palette.textPrimary)
-            dot.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(if (enabled) palette.statusOn else palette.statusOff)
-            }
+            dot.background = palette.indicatorDot(if (enabled) palette.statusOn else palette.statusOff)
             statusView.text = statusText
             statusView.setTextColor(palette.textSecondary)
         }
@@ -4041,10 +4077,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     isClickable = true
                     isFocusable = true
                     setPadding(dp(12), dp(7), dp(12), dp(7))
-                    background = palette.roundedCard(
+                    background = palette.pillCard(
                         fillColor = if (isSelected) palette.surfacePillActive else palette.surfacePill,
                         strokeColor = if (isSelected) palette.borderActive else palette.borderSubtle,
-                        strokePx = dp(1),
+                        strokePx = pillStrokePx,
                         radiusPx = dpF(18)
                     )
                     layoutParams = LinearLayout.LayoutParams(
@@ -4059,10 +4095,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply {
                             marginEnd = dp(6)
                         }
-                        background = GradientDrawable().apply {
-                            shape = GradientDrawable.OVAL
-                            setColor(palette.statusOn)
-                        }
+                        background = palette.indicatorDot(palette.statusOn)
                     }
                     pill.addView(dot)
                 }
@@ -4073,6 +4106,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     isSingleLine = true
                     ellipsize = TextUtils.TruncateAt.END
                     maxWidth = dp(150)
+                    typeface = Typeface.create(
+                        when {
+                            palette.isInk -> Typeface.SERIF
+                            palette.isPixelWinter -> Typeface.MONOSPACE
+                            else -> Typeface.SANS_SERIF
+                        },
+                        Typeface.NORMAL
+                    )
                     setTextColor(if (isSelected) palette.textPrimary else palette.textSecondary)
                 }
                 pill.addView(tvLabel)
@@ -4104,10 +4145,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     isFocusable = true
                     setTextColor(palette.textSecondary)
                     setPadding(dp(12), dp(7), dp(12), dp(7))
-                    background = palette.roundedCard(
+                    typeface = Typeface.create(
+                        when {
+                            palette.isInk -> Typeface.SERIF
+                            palette.isPixelWinter -> Typeface.MONOSPACE
+                            else -> Typeface.SANS_SERIF
+                        },
+                        Typeface.NORMAL
+                    )
+                    background = palette.pillCard(
                         fillColor = palette.surfacePill,
                         strokeColor = palette.borderSubtle,
-                        strokePx = dp(1),
+                        strokePx = pillStrokePx,
                         radiusPx = dpF(18)
                     )
                     layoutParams = LinearLayout.LayoutParams(
@@ -4206,7 +4255,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             cardPerformanceMode.background = palette.roundedCard(
                 fillColor = if (perfOn) palette.surfaceTileActive else palette.surfaceTile,
                 strokeColor = if (perfOn) palette.borderActive else palette.borderSubtle,
-                strokePx = dp(1),
+                strokePx = cardStrokePx,
                 radiusPx = dpF(14)
             )
             ivPerfMode.setColorFilter(if (perfOn) palette.accent else palette.textSecondary)
@@ -4217,10 +4266,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 "高刷解锁 · 去模糊 · 长对话流畅加速"
             }
             tvPerfModeSubtitle.setTextColor(palette.textSecondary)
-            dotPerfMode.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(if (perfOn) palette.statusOn else palette.statusOff)
-            }
+            dotPerfMode.background = palette.indicatorDot(if (perfOn) palette.statusOn else palette.statusOff)
             tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
             tvPerfModeStatus.setTextColor(if (perfOn) palette.accent else palette.textSecondary)
 
@@ -4229,7 +4275,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             cardPipKeepAlive.background = palette.roundedCard(
                 fillColor = if (pipOn) palette.surfaceTileActive else palette.surfaceTile,
                 strokeColor = if (pipOn) palette.borderActive else palette.borderSubtle,
-                strokePx = dp(1),
+                strokePx = cardStrokePx,
                 radiusPx = dpF(14)
             )
             cardPipKeepAlive.alpha = if (pipSupported) 1.0f else 0.55f
@@ -4241,10 +4287,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 else -> "开启性能模式时默认联动 · 可独立开关"
             }
             tvPipKeepAliveSubtitle.setTextColor(palette.textSecondary)
-            dotPipKeepAlive.background = GradientDrawable().apply {
-                shape = GradientDrawable.OVAL
-                setColor(if (pipOn) palette.statusOn else palette.statusOff)
-            }
+            dotPipKeepAlive.background = palette.indicatorDot(if (pipOn) palette.statusOn else palette.statusOff)
             tvPipKeepAliveStatus.text = when {
                 !pipSupported -> "不可用"
                 pipOn -> "已开启"
@@ -4252,12 +4295,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             tvPipKeepAliveStatus.setTextColor(if (pipOn) palette.accent else palette.textSecondary)
 
-            val ignoringBatOpt = isIgnoringBatteryOptimizationsCompat()
-            tvRowBatteryPerfSummary.text = if (ignoringBatOpt) {
-                "已加入电池白名单（建议再确认自启动与多任务上锁）"
-            } else {
-                "尚未忽略电池优化 · 点此设为“无限制”"
+            val curStyle = getConsoleStyle()
+            val toneLabel = when (curStyle) {
+                ConsoleThemePalette.STYLE_INK -> if (palette.isDark) "砚夜深" else "宣纸浅"
+                ConsoleThemePalette.STYLE_PIXEL_WINTER -> if (palette.isDark) "雪夜深" else "雪原浅"
+                else -> if (palette.isDark) "深色" else "浅色"
             }
+            tvRowAppearanceSummary.text = "${ConsoleThemePalette.styleDisplayName(curStyle)} · $toneLabel"
 
             tvRowNotifySummary.text = if (!bgNotify) {
                 "已关闭（点此开启或配置通知方式与震动）"
@@ -4425,8 +4469,27 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         rowTriggerSettings.setOnClickListener {
             showTriggerSettingsDialog { renderUiAction() }
         }
-        rowBatteryPerfSettings.setOnClickListener {
-            showBatteryPerfDialog { renderUiAction() }
+        rowConsoleAppearance.setOnClickListener {
+            showAppearancePickerDialog { selectedStyle ->
+                prefs.edit().putInt(KEY_CONSOLE_STYLE, selectedStyle).apply()
+                Toast.makeText(
+                    this,
+                    "已切换外观：${ConsoleThemePalette.styleDisplayName(selectedStyle)}",
+                    Toast.LENGTH_SHORT
+                ).show()
+                val curDraftUrl = etServerUrl.text?.toString()
+                val curDraftLabel = etFirstBookmarkLabel.text?.toString()
+                val savedScrollY = scrollSettingsBody.scrollY
+                settingsDialog = null
+                createdDialog.dismiss()
+                showSettingsDialog(
+                    isFirstLaunch = isFirstLaunch,
+                    draftUrl = curDraftUrl,
+                    draftLabel = curDraftLabel,
+                    initialScrollY = savedScrollY,
+                    fixedEasterEggIndex = currentEasterEggIdx
+                )
+            }
         }
         rowUpdateSettings.setOnClickListener {
             showUpdateSettingsDialog()
@@ -6107,10 +6170,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 statusText = "后台全力运行中"
             }
         }
-        dotPipState.background = GradientDrawable().apply {
-            shape = GradientDrawable.OVAL
-            setColor(dotColor)
-        }
+        val curPalette = getCurrentConsolePalette()
+        dotPipState.background = curPalette.indicatorDot(dotColor)
         tvPipStatus.text = statusText
     }
 
@@ -6179,76 +6240,165 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    private fun isIgnoringBatteryOptimizationsCompat(): Boolean {
-        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
-        return try {
-            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
-            pm?.isIgnoringBatteryOptimizations(packageName) == true
-        } catch (_: Exception) {
-            false
-        }
-    }
-
-    @SuppressLint("BatteryLife")
-    private fun showBatteryPerfDialog(onChanged: () -> Unit) {
+    private fun showAppearancePickerDialog(onSelectStyle: (Int) -> Unit) {
         if (isFinishing || isDestroyed) return
         activeSubConsoleDialog?.dismiss()
-        val ignored = isIgnoringBatteryOptimizationsCompat()
-        val statusLine = if (ignored) {
-            "当前状态：已加入系统电池优化白名单"
-        } else {
-            "当前状态：尚未忽略电池优化（切后台易被系统限频或休眠）"
-        }
-        val msg = "$statusLine\n\n" +
-            "如需手机在后台尽量保持全力运行，请在系统设置中检查以下 3 项：\n" +
-            "1. 电池 / 省电策略设为「无限制」\n" +
-            "2. 开启「允许自启动 / 允许后台活动」\n" +
-            "3. 在多任务界面给本应用卡片「上锁」\n\n" +
-            "说明：非 Root 应用无法直接锁死 CPU/GPU 主频，上述系统白名单配合「性能模式 + 小窗保活」已是 Android 允许的最高保活与流畅度方案。"
+        val isDark = isEffectiveDarkMode()
+        val currentStyle = getConsoleStyle()
+        val activePalette = ConsoleThemePalette.forMode(isDark, currentStyle)
+        val themedCtx = getThemedDialogContext()
 
-        val builder = newThemedAlertDialogBuilder()
-            .setTitle("后台无限制与电池白名单")
-            .setMessage(msg)
-            .setPositiveButton("前往应用详情") { _, _ ->
-                try {
-                    val intent = Intent(
-                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
-                        Uri.parse("package:$packageName")
-                    )
-                    suppressNextAutoPipBriefly()
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    Toast.makeText(this, "无法打开系统应用详情页", Toast.LENGTH_SHORT).show()
+        val container = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(6))
+        }
+
+        data class StyleOption(val style: Int, val title: String, val desc: String)
+        val options = listOf(
+            StyleOption(
+                ConsoleThemePalette.STYLE_MATTE,
+                "极简哑光",
+                "中性灰阶 · 清晰克制（默认）"
+            ),
+            StyleOption(
+                ConsoleThemePalette.STYLE_INK,
+                "水墨风",
+                "生宣砚墨 · 远山淡墨 · 朱砂微印 · 衬线字"
+            ),
+            StyleOption(
+                ConsoleThemePalette.STYLE_PIXEL_WINTER,
+                "像素冬日",
+                "雪檐冬杉 · 像素硬边 · 暖炉琥珀 · 等宽字"
+            )
+        )
+
+        var pickerDialog: AlertDialog? = null
+        options.forEachIndexed { idx, opt ->
+            val previewPal = ConsoleThemePalette.forMode(isDark, opt.style)
+            val isSelected = opt.style == currentStyle
+
+            val row = LinearLayout(themedCtx).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(12), dp(11), dp(12), dp(11))
+                background = previewPal.roundedCard(
+                    fillColor = if (isSelected) previewPal.surfaceTileActive else previewPal.surfaceTile,
+                    strokeColor = if (isSelected) previewPal.borderActive else previewPal.borderSubtle,
+                    strokePx = if (previewPal.isPixelWinter) dp(2) else dp(1),
+                    radiusPx = dpF(12)
+                )
+                layoutParams = LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    if (idx > 0) topMargin = dp(10)
                 }
             }
+
+            // 缩略色卡预览
+            val swatch = FrameLayout(themedCtx).apply {
+                layoutParams = LinearLayout.LayoutParams(dp(44), dp(32)).apply {
+                    marginEnd = dp(12)
+                }
+                background = previewPal.pillCard(
+                    fillColor = previewPal.surfaceBase,
+                    strokeColor = previewPal.borderActive,
+                    strokePx = dp(1),
+                    radiusPx = dpF(7)
+                )
+            }
+            val innerBlock = View(themedCtx).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(22), dp(14)).apply {
+                    gravity = Gravity.BOTTOM or Gravity.START
+                    marginStart = dp(5)
+                    bottomMargin = dp(5)
+                }
+                background = previewPal.pillCard(
+                    fillColor = previewPal.surfaceTile,
+                    strokeColor = previewPal.borderSubtle,
+                    strokePx = dp(1),
+                    radiusPx = dpF(3)
+                )
+            }
+            val accentDot = View(themedCtx).apply {
+                layoutParams = FrameLayout.LayoutParams(dp(8), dp(8)).apply {
+                    gravity = Gravity.TOP or Gravity.END
+                    topMargin = dp(5)
+                    marginEnd = dp(5)
+                }
+                background = previewPal.indicatorDot(previewPal.accent)
+            }
+            swatch.addView(innerBlock)
+            swatch.addView(accentDot)
+
+            val textCol = LinearLayout(themedCtx).apply {
+                orientation = LinearLayout.VERTICAL
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            }
+            val fontFamily = when (opt.style) {
+                ConsoleThemePalette.STYLE_INK -> Typeface.SERIF
+                ConsoleThemePalette.STYLE_PIXEL_WINTER -> Typeface.MONOSPACE
+                else -> Typeface.SANS_SERIF
+            }
+            val tvTitle = TextView(themedCtx).apply {
+                text = opt.title
+                textSize = 14f
+                typeface = Typeface.create(fontFamily, Typeface.BOLD)
+                setTextColor(previewPal.textPrimary)
+                maxLines = 1
+            }
+            val tvDesc = TextView(themedCtx).apply {
+                text = opt.desc
+                textSize = 11f
+                typeface = Typeface.create(fontFamily, Typeface.NORMAL)
+                setTextColor(previewPal.textSecondary)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(0, dp(2), 0, 0)
+            }
+            textCol.addView(tvTitle)
+            textCol.addView(tvDesc)
+
+            val tvTag = TextView(themedCtx).apply {
+                text = if (isSelected) "当前" else "切换"
+                textSize = 11.5f
+                typeface = Typeface.create(fontFamily, Typeface.NORMAL)
+                setTextColor(if (isSelected) previewPal.accent else previewPal.textSecondary)
+                setPadding(dp(8), 0, dp(2), 0)
+                maxLines = 1
+            }
+
+            row.addView(swatch)
+            row.addView(textCol)
+            row.addView(tvTag)
+            row.setOnClickListener {
+                pickerDialog?.dismiss()
+                if (opt.style != currentStyle) {
+                    onSelectStyle(opt.style)
+                }
+            }
+            container.addView(row)
+        }
+
+        val hint = TextView(themedCtx).apply {
+            text = "提示：三套外观均同时支持深色 / 浅色（点击控制台右上角图标即可切换昼夜）。"
+            textSize = 11f
+            setTextColor(activePalette.textSecondary)
+            setPadding(dp(2), dp(12), dp(2), dp(2))
+        }
+        container.addView(hint)
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("选择控制台外观")
+            .setView(container)
             .setNegativeButton("关闭", null)
-
-        if (!ignored && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
-            builder.setNeutralButton("申请电池白名单") { _, _ ->
-                try {
-                    val intent = Intent(
-                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
-                        Uri.parse("package:$packageName")
-                    )
-                    suppressNextAutoPipBriefly()
-                    startActivity(intent)
-                } catch (_: Exception) {
-                    try {
-                        suppressNextAutoPipBriefly()
-                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
-                    } catch (_: Exception) {
-                        Toast.makeText(this, "无法打开电池优化设置，请在系统设置中手动查找", Toast.LENGTH_LONG).show()
-                    }
-                }
-                onChanged()
-            }
-        }
-
-        val dlg = builder.create()
+            .create()
+        pickerDialog = dlg
         dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
         dlg.setOnDismissListener {
             if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
-            onChanged()
         }
         activeSubConsoleDialog = dlg
         dlg.show()
