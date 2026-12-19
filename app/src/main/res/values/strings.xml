@@ -63,6 +63,10 @@
     <string name="theme_switch_system_toast">已恢复跟随系统深浅色</string>
     <string name="theme_toggle_desc">切换设置面板深浅色</string>
     <string name="perf_mode_title">性能模式</string>
-    <string name="perf_mode_enabled">已开启性能全开模式（高刷解锁 · 去模糊 · 长对话渲染加速）</string>
+    <string name="perf_mode_enabled">已开启性能全开模式（高刷 · 去模糊 · 图片异步懒加载）</string>
     <string name="perf_mode_disabled">已切换为标准模式（基础优化仍保持开启）</string>
+    <string name="pip_keep_alive_title">小窗后台保活</string>
+    <string name="pip_keep_alive_enabled">已开启小窗保活（切后台自动缩为小窗，全力运行不冻结）</string>
+    <string name="pip_keep_alive_disabled">已关闭小窗后台保活</string>
+    <string name="pip_not_supported">当前系统不支持画中画小窗（需 Android 8.0+）</string>
 </resources>

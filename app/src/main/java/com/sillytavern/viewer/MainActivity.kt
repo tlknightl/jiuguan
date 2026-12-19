@@ -8,6 +8,7 @@ import android.app.DownloadManager
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.app.PictureInPictureParams
 import android.content.BroadcastReceiver
 import android.content.ContentValues
 import android.content.Context
@@ -46,6 +47,7 @@ import android.text.Spanned
 import android.text.TextUtils
 import android.text.style.RelativeSizeSpan
 import android.util.Base64
+import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.LayoutInflater
@@ -133,6 +135,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
         private const val KEY_PERFORMANCE_MODE = "performance_mode"
+        private const val KEY_PIP_KEEP_ALIVE = "pip_keep_alive"
+        private const val KEY_PIP_AUTO_BY_PERF = "pip_auto_by_perf"
+        private const val KEY_PIP_USER_OPT_OUT = "pip_user_opt_out"
 
         // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）
         private const val KEY_THEME_MODE = "ui_theme_mode"
@@ -257,6 +262,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var btnCloseOverlay: TextView
     private var overlayShouldClearHistoryOnBlank = false
 
+    // 画中画（PiP）小窗后台保活覆盖层与状态恢复记录
+    private lateinit var pipStatusOverlay: FrameLayout
+    private lateinit var dotPipState: View
+    private lateinit var tvPipTitle: TextView
+    private lateinit var tvPipStatus: TextView
+    private var savedOverlayVisibleBeforePip = false
+    private var savedProgressVisibleBeforePip = false
+    private var suppressPipUntilMs = 0L
+
     // 文件选择器回调（用于导入 PNG 角色卡、JSON 世界书/预设/正则/聊天记录等）
     private var filePathCallback: ValueCallback<Array<Uri>>? = null
 
@@ -299,6 +313,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // 高频热路径内存缓存开关（避免每次触摸帧读 SharedPreferences）
     private var isTripleTapEnabledCached = false
     private var isPerfModeEnabledCached = false
+    private var isPipKeepAliveEnabledCached = false
 
     // 记录上次系统夜间模式掩码，供 configChanges 拦截 uiMode 时同步刷新主题资源
     private var lastUiNightModeMask: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
@@ -428,6 +443,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         isTripleTapEnabledCached = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
         isPerfModeEnabledCached = prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
+        isPipKeepAliveEnabledCached = canUsePip() && prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
@@ -438,6 +454,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         overlayContainer = findViewById(R.id.overlayContainer)
         overlayWebContainer = findViewById(R.id.overlayWebContainer)
         btnCloseOverlay = findViewById(R.id.btnCloseOverlay)
+        pipStatusOverlay = findViewById(R.id.pipStatusOverlay)
+        dotPipState = findViewById(R.id.dotPipState)
+        tvPipTitle = findViewById(R.id.tvPipTitle)
+        tvPipStatus = findViewById(R.id.tvPipStatus)
 
         // 兜底校验：至少保留一种设置呼出方式（小齿轮 / 摇一摇 / 三连击）
         ensureAtLeastOneTriggerEnabled()
@@ -497,6 +517,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 5. 配置 WebView（放行局域网 HTTP、DOMStorage、文件导入 onShowFileChooser、文件导出 DownloadListener & Blob 桥接）
         setupWebView()
         applyPerformanceMode(isPerfModeEnabledCached, injectWeb = false)
+        updatePictureInPictureParams()
+        if (isPipKeepAliveEnabledCached) {
+            KeepAliveService.start(this)
+        }
 
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
         setupBackPressInterceptor()
@@ -680,7 +704,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
         super.onWindowFocusChanged(hasFocus)
-        if (hasFocus) {
+        if (hasFocus && !isInPipModeNow()) {
             hideSystemBars()
         }
     }
@@ -827,12 +851,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
                             Uri.parse("package:$packageName")
                         )
+                        suppressNextAutoPipBriefly()
                         startActivity(intent)
                     }
                 } catch (_: Exception) {
                 }
             }
-        } else {
+        } else if (!isPipKeepAliveEnabledCached) {
             KeepAliveService.stop(this)
         }
     }
@@ -1682,6 +1707,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun openInSystemBrowser(uri: Uri) {
         try {
+            suppressNextAutoPipBriefly()
             startActivity(Intent(Intent.ACTION_VIEW, uri))
         } catch (e: Exception) {
             Toast.makeText(this, "未找到可用的外部浏览器", Toast.LENGTH_SHORT).show()
@@ -1789,6 +1815,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         injectPasswordHelperScript()
                         injectReplyNotifyScript()
                         injectPerformanceModeScript(isPerfModeEnabledCached)
+                        if (isPerfModeEnabledCached) {
+                            mainHandler.postDelayed({
+                                if (!mainWebViewDestroyed && !isFinishing && !isDestroyed) {
+                                    runCatching {
+                                        webView.evaluateJavascript(
+                                            "window.__stPerfModeActive && window.__stOptimizePerfImages && window.__stOptimizePerfImages();",
+                                            null
+                                        )
+                                    }
+                                }
+                            }, 1800L)
+                        }
                     }
                 }
             }
@@ -1981,6 +2019,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 return try {
+                    suppressNextAutoPipBriefly()
                     fileChooserLauncher.launch(
                         Intent.createChooser(intent, "选择要导入酒馆的角色卡 / 预设 / 世界书")
                     )
@@ -3815,6 +3854,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val dotPerfMode = dialogView.findViewById<View>(R.id.dotPerfMode)
         val tvPerfModeStatus = dialogView.findViewById<TextView>(R.id.tvPerfModeStatus)
 
+        val cardPipKeepAlive = dialogView.findViewById<LinearLayout>(R.id.cardPipKeepAlive)
+        val ivPipKeepAlive = dialogView.findViewById<ImageView>(R.id.ivPipKeepAlive)
+        val tvPipKeepAliveTitle = dialogView.findViewById<TextView>(R.id.tvPipKeepAliveTitle)
+        val tvPipKeepAliveSubtitle = dialogView.findViewById<TextView>(R.id.tvPipKeepAliveSubtitle)
+        val dotPipKeepAlive = dialogView.findViewById<View>(R.id.dotPipKeepAlive)
+        val tvPipKeepAliveStatus = dialogView.findViewById<TextView>(R.id.tvPipKeepAliveStatus)
+
         val cardConsoleRows = dialogView.findViewById<LinearLayout>(R.id.cardConsoleRows)
         val rowNotifySettings = dialogView.findViewById<LinearLayout>(R.id.rowNotifySettings)
         val ivRowNotify = dialogView.findViewById<ImageView>(R.id.ivRowNotify)
@@ -3836,6 +3882,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val tvRowTriggerSummary = dialogView.findViewById<TextView>(R.id.tvRowTriggerSummary)
         val ivChevronTrigger = dialogView.findViewById<ImageView>(R.id.ivChevronTrigger)
         val divRow3 = dialogView.findViewById<View>(R.id.divRow3)
+
+        val rowBatteryPerfSettings = dialogView.findViewById<LinearLayout>(R.id.rowBatteryPerfSettings)
+        val ivRowBatteryPerf = dialogView.findViewById<ImageView>(R.id.ivRowBatteryPerf)
+        val tvRowBatteryPerfTitle = dialogView.findViewById<TextView>(R.id.tvRowBatteryPerfTitle)
+        val tvRowBatteryPerfSummary = dialogView.findViewById<TextView>(R.id.tvRowBatteryPerfSummary)
+        val ivChevronBatteryPerf = dialogView.findViewById<ImageView>(R.id.ivChevronBatteryPerf)
+        val divRow4 = dialogView.findViewById<View>(R.id.divRow4)
 
         val rowUpdateSettings = dialogView.findViewById<LinearLayout>(R.id.rowUpdateSettings)
         val ivRowUpdate = dialogView.findViewById<ImageView>(R.id.ivRowUpdate)
@@ -3895,17 +3948,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         divRow1.setBackgroundColor(palette.divider)
         divRow2.setBackgroundColor(palette.divider)
         divRow3.setBackgroundColor(palette.divider)
+        divRow4.setBackgroundColor(palette.divider)
 
-        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowUpdate).forEach {
+        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowBatteryPerf, ivRowUpdate).forEach {
             it.setColorFilter(palette.textSecondary)
         }
-        listOf(ivChevronNotify, ivChevronDisplay, ivChevronTrigger, ivChevronUpdate).forEach {
+        listOf(ivChevronNotify, ivChevronDisplay, ivChevronTrigger, ivChevronBatteryPerf, ivChevronUpdate).forEach {
             it.setColorFilter(palette.textSecondary)
         }
-        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowUpdateTitle).forEach {
+        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowBatteryPerfTitle, tvRowUpdateTitle).forEach {
             it.setTextColor(palette.textPrimary)
         }
-        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowUpdateVersion).forEach {
+        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowBatteryPerfSummary, tvRowUpdateVersion).forEach {
             it.setTextColor(palette.textSecondary)
         }
         tvConsoleFooterHint.setTextColor(palette.textSecondary)
@@ -4170,6 +4224,41 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
             tvPerfModeStatus.setTextColor(if (perfOn) palette.accent else palette.textSecondary)
 
+            val pipSupported = canUsePip()
+            val pipOn = pipSupported && isPipKeepAliveEnabledCached
+            cardPipKeepAlive.background = palette.roundedCard(
+                fillColor = if (pipOn) palette.surfaceTileActive else palette.surfaceTile,
+                strokeColor = if (pipOn) palette.borderActive else palette.borderSubtle,
+                strokePx = dp(1),
+                radiusPx = dpF(14)
+            )
+            cardPipKeepAlive.alpha = if (pipSupported) 1.0f else 0.55f
+            ivPipKeepAlive.setColorFilter(if (pipOn) palette.accent else palette.textSecondary)
+            tvPipKeepAliveTitle.setTextColor(palette.textPrimary)
+            tvPipKeepAliveSubtitle.text = when {
+                !pipSupported -> "当前系统不支持画中画（需 Android 8.0+）"
+                pipOn -> "切后台自动缩为小窗 · 保持全力运行"
+                else -> "开启性能模式时默认联动 · 可独立开关"
+            }
+            tvPipKeepAliveSubtitle.setTextColor(palette.textSecondary)
+            dotPipKeepAlive.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (pipOn) palette.statusOn else palette.statusOff)
+            }
+            tvPipKeepAliveStatus.text = when {
+                !pipSupported -> "不可用"
+                pipOn -> "已开启"
+                else -> "已关闭"
+            }
+            tvPipKeepAliveStatus.setTextColor(if (pipOn) palette.accent else palette.textSecondary)
+
+            val ignoringBatOpt = isIgnoringBatteryOptimizationsCompat()
+            tvRowBatteryPerfSummary.text = if (ignoringBatOpt) {
+                "已加入电池白名单（建议再确认自启动与多任务上锁）"
+            } else {
+                "尚未忽略电池优化 · 点此设为“无限制”"
+            }
+
             tvRowNotifySummary.text = if (!bgNotify) {
                 "已关闭（点此开启或配置通知方式与震动）"
             } else {
@@ -4267,10 +4356,49 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         cardPerformanceMode.setOnClickListener {
             val next = !prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
-            prefs.edit().putBoolean(KEY_PERFORMANCE_MODE, next).apply()
+            val editor = prefs.edit().putBoolean(KEY_PERFORMANCE_MODE, next)
+            var pipLinkedNote = ""
+            if (next) {
+                if (canUsePip() && !prefs.getBoolean(KEY_PIP_USER_OPT_OUT, false)) {
+                    editor.putBoolean(KEY_PIP_KEEP_ALIVE, true)
+                    editor.putBoolean(KEY_PIP_AUTO_BY_PERF, true)
+                    isPipKeepAliveEnabledCached = true
+                    KeepAliveService.start(this)
+                    pipLinkedNote = " · 已联动小窗保活"
+                }
+            } else if (prefs.getBoolean(KEY_PIP_AUTO_BY_PERF, false)) {
+                editor.putBoolean(KEY_PIP_KEEP_ALIVE, false)
+                editor.putBoolean(KEY_PIP_AUTO_BY_PERF, false)
+                isPipKeepAliveEnabledCached = false
+            }
+            editor.apply()
             applyPerformanceMode(next, injectWeb = true)
+            updatePictureInPictureParams()
             renderConsoleUiState()
-            val msgRes = if (next) R.string.perf_mode_enabled else R.string.perf_mode_disabled
+            val baseMsg = getString(if (next) R.string.perf_mode_enabled else R.string.perf_mode_disabled)
+            Toast.makeText(this, "$baseMsg$pipLinkedNote", Toast.LENGTH_SHORT).show()
+        }
+
+        cardPipKeepAlive.setOnClickListener {
+            if (!canUsePip()) {
+                Toast.makeText(this, getString(R.string.pip_not_supported), Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            val next = !prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
+            prefs.edit()
+                .putBoolean(KEY_PIP_KEEP_ALIVE, next)
+                .putBoolean(KEY_PIP_USER_OPT_OUT, !next)
+                .putBoolean(KEY_PIP_AUTO_BY_PERF, false)
+                .apply()
+            isPipKeepAliveEnabledCached = next
+            if (next) {
+                KeepAliveService.start(this)
+            } else if (!prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)) {
+                KeepAliveService.stop(this)
+            }
+            updatePictureInPictureParams()
+            renderConsoleUiState()
+            val msgRes = if (next) R.string.pip_keep_alive_enabled else R.string.pip_keep_alive_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
@@ -4296,6 +4424,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         rowTriggerSettings.setOnClickListener {
             showTriggerSettingsDialog { renderUiAction() }
+        }
+        rowBatteryPerfSettings.setOnClickListener {
+            showBatteryPerfDialog { renderUiAction() }
         }
         rowUpdateSettings.setOnClickListener {
             showUpdateSettingsDialog()
@@ -5722,6 +5853,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES,
                             Uri.parse("package:$packageName")
                         )
+                        suppressNextAutoPipBriefly()
                         startActivity(intent)
                     } catch (_: Exception) {
                         Toast.makeText(this, "请前往系统设置允许本应用安装未知来源应用", Toast.LENGTH_LONG).show()
@@ -5746,6 +5878,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
                 addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
             }
+            suppressNextAutoPipBriefly()
             startActivity(installIntent)
         } catch (e: Exception) {
             Toast.makeText(
@@ -5778,8 +5911,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         @JavascriptInterface
         fun onGenerationStateChanged(generating: Boolean) {
             isGeneratingInWeb = generating
-            if (generating && !isActivityResumed && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
-                mainHandler.post { startBgWatchdog() }
+            mainHandler.post {
+                if (isInPipModeNow()) updatePipStatusText()
+                if (generating && !isActivityResumed && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+                    startBgWatchdog()
+                }
             }
         }
 
@@ -5787,12 +5923,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         fun onReplyFinished(characterName: String?) {
             isGeneratingInWeb = false
             runOnUiThread {
+                if (isInPipModeNow()) updatePipStatusText()
                 if (!prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) return@runOnUiThread
-                // 仅在 App 切到后台或息屏时弹出系统提醒，前台正在看屏幕时不打扰
-                if (isActivityResumed) return@runOnUiThread
+                // 仅在 App 切到后台、小窗或息屏时弹出系统提醒，前台全屏观看时不打扰
+                if (isActivityResumed && !isInPipModeNow()) return@runOnUiThread
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastReplyNotificationTime < 2000L) return@runOnUiThread
                 lastReplyNotificationTime = now
+                if (isInPipModeNow()) updatePipStatusText()
                 showBackgroundReplyNotification(characterName)
             }
         }
@@ -5908,6 +6046,214 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun canUsePip(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            packageManager.hasSystemFeature(PackageManager.FEATURE_PICTURE_IN_PICTURE)
+    }
+
+    private fun isInPipModeNow(): Boolean {
+        return Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && isInPictureInPictureMode
+    }
+
+    private fun shouldAutoEnterPip(): Boolean {
+        return canUsePip() && isPipKeepAliveEnabledCached
+    }
+
+    private fun suppressNextAutoPipBriefly() {
+        suppressPipUntilMs = SystemClock.elapsedRealtime() + 2500L
+    }
+
+    private fun updatePictureInPictureParams() {
+        if (!canUsePip()) return
+        try {
+            val builder = PictureInPictureParams.Builder()
+                .setAspectRatio(Rational(16, 9))
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                builder.setAutoEnterEnabled(shouldAutoEnterPip())
+                builder.setSeamlessResizeEnabled(false)
+            }
+            setPictureInPictureParams(builder.build())
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun dismissDialogsForPip() {
+        runCatching { settingsDialog?.dismiss() }
+        runCatching { activeSubConsoleDialog?.dismiss() }
+        runCatching { activeBookmarkManagerDialog?.dismiss() }
+        runCatching { activeAddEditBookmarkDialog?.dismiss() }
+        runCatching { activeAccountManagerDialog?.dismiss() }
+        runCatching { activeAddEditAccountDialog?.dismiss() }
+        runCatching { activeUpdateAvailableDialog?.dismiss() }
+        runCatching { activeUpdateErrorDialog?.dismiss() }
+    }
+
+    private fun updatePipStatusText() {
+        val recentReply = lastReplyNotificationTime > 0L &&
+            (SystemClock.elapsedRealtime() - lastReplyNotificationTime) < 60_000L
+        val dotColor: Int
+        val statusText: String
+        when {
+            isGeneratingInWeb -> {
+                dotColor = 0xFFE6A23C.toInt()
+                statusText = "AI 正在全力生成…"
+            }
+            recentReply -> {
+                dotColor = 0xFF52C48A.toInt()
+                statusText = "回复已完成 · 点此展开"
+            }
+            else -> {
+                dotColor = 0xFF52C48A.toInt()
+                statusText = "后台全力运行中"
+            }
+        }
+        dotPipState.background = GradientDrawable().apply {
+            shape = GradientDrawable.OVAL
+            setColor(dotColor)
+        }
+        tvPipStatus.text = statusText
+    }
+
+    override fun onUserLeaveHint() {
+        super.onUserLeaveHint()
+        if (Build.VERSION.SDK_INT in Build.VERSION_CODES.O until Build.VERSION_CODES.S &&
+            shouldAutoEnterPip() &&
+            !isInPipModeNow() &&
+            !isFinishing &&
+            !isDestroyed &&
+            SystemClock.elapsedRealtime() > suppressPipUntilMs
+        ) {
+            try {
+                dismissDialogsForPip()
+                val params = PictureInPictureParams.Builder()
+                    .setAspectRatio(Rational(16, 9))
+                    .build()
+                enterPictureInPictureMode(params)
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    override fun onPictureInPictureModeChanged(
+        isInPictureInPictureMode: Boolean,
+        newConfig: Configuration
+    ) {
+        super.onPictureInPictureModeChanged(isInPictureInPictureMode, newConfig)
+        if (isInPictureInPictureMode) {
+            dismissDialogsForPip()
+            savedOverlayVisibleBeforePip = overlayContainer.visibility == View.VISIBLE
+            savedProgressVisibleBeforePip = progressBar.visibility == View.VISIBLE
+            btnQuickSettings.visibility = View.GONE
+            tvBatteryIndicator.visibility = View.GONE
+            tvTimeIndicator.visibility = View.GONE
+            progressBar.visibility = View.GONE
+            overlayContainer.visibility = View.GONE
+            // 关键：保持底层 webView 仍为 View.VISIBLE，让 Chromium 认为页面处于可见窗口状态而不冻结 JS/SSE
+            pipStatusOverlay.visibility = View.VISIBLE
+            updatePipStatusText()
+            if (!mainWebViewDestroyed) {
+                runCatching { webView.resumeTimers() }
+            }
+            if (prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+                startBgWatchdog()
+            }
+            if (isPipKeepAliveEnabledCached || prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)) {
+                KeepAliveService.start(this)
+            }
+        } else {
+            pipStatusOverlay.visibility = View.GONE
+            btnQuickSettings.visibility =
+                if (prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)) View.VISIBLE else View.GONE
+            tvBatteryIndicator.visibility =
+                if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) View.VISIBLE else View.GONE
+            tvTimeIndicator.visibility =
+                if (prefs.getBoolean(KEY_SHOW_TIME, true)) View.VISIBLE else View.GONE
+            progressBar.visibility =
+                if (savedProgressVisibleBeforePip) View.VISIBLE else View.GONE
+            overlayContainer.visibility =
+                if (savedOverlayVisibleBeforePip && overlayWebView != null) View.VISIBLE else View.GONE
+            applyDisplayRefreshRate(isPerfModeEnabledCached)
+            if (isActivityResumed && !isFinishing && !isDestroyed) {
+                hideSystemBars()
+            }
+        }
+    }
+
+    private fun isIgnoringBatteryOptimizationsCompat(): Boolean {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M) return true
+        return try {
+            val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
+            pm?.isIgnoringBatteryOptimizations(packageName) == true
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    @SuppressLint("BatteryLife")
+    private fun showBatteryPerfDialog(onChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        val ignored = isIgnoringBatteryOptimizationsCompat()
+        val statusLine = if (ignored) {
+            "当前状态：已加入系统电池优化白名单"
+        } else {
+            "当前状态：尚未忽略电池优化（切后台易被系统限频或休眠）"
+        }
+        val msg = "$statusLine\n\n" +
+            "如需手机在后台尽量保持全力运行，请在系统设置中检查以下 3 项：\n" +
+            "1. 电池 / 省电策略设为「无限制」\n" +
+            "2. 开启「允许自启动 / 允许后台活动」\n" +
+            "3. 在多任务界面给本应用卡片「上锁」\n\n" +
+            "说明：非 Root 应用无法直接锁死 CPU/GPU 主频，上述系统白名单配合「性能模式 + 小窗保活」已是 Android 允许的最高保活与流畅度方案。"
+
+        val builder = newThemedAlertDialogBuilder()
+            .setTitle("后台无限制与电池白名单")
+            .setMessage(msg)
+            .setPositiveButton("前往应用详情") { _, _ ->
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                        Uri.parse("package:$packageName")
+                    )
+                    suppressNextAutoPipBriefly()
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    Toast.makeText(this, "无法打开系统应用详情页", Toast.LENGTH_SHORT).show()
+                }
+            }
+            .setNegativeButton("关闭", null)
+
+        if (!ignored && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+            builder.setNeutralButton("申请电池白名单") { _, _ ->
+                try {
+                    val intent = Intent(
+                        Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS,
+                        Uri.parse("package:$packageName")
+                    )
+                    suppressNextAutoPipBriefly()
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    try {
+                        suppressNextAutoPipBriefly()
+                        startActivity(Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))
+                    } catch (_: Exception) {
+                        Toast.makeText(this, "无法打开电池优化设置，请在系统设置中手动查找", Toast.LENGTH_LONG).show()
+                    }
+                }
+                onChanged()
+            }
+        }
+
+        val dlg = builder.create()
+        dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+            onChanged()
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
     private fun injectPerformanceModeScript(enabled: Boolean) {
         val css = """
             *, *::before, *::after {
@@ -5923,11 +6269,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             #chat > .mes {
                 contain: layout style !important;
                 box-shadow: none !important;
+                text-shadow: none !important;
             }
             #chat > .mes:not(:nth-last-child(-n+6)) {
                 content-visibility: auto !important;
                 contain-intrinsic-size: 1px 180px !important;
                 contain-intrinsic-size: auto 180px !important;
+            }
+            #chat > .mes:not(:nth-last-child(-n+6)) * {
+                animation: none !important;
             }
         """.trimIndent()
         val js = if (enabled) {
@@ -5942,11 +6292,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         (document.head || document.documentElement).appendChild(el);
                     }
                     el.textContent = $quotedCss;
+                    window.__stPerfModeActive = true;
+                    if (!window.__stOptimizePerfImages) {
+                        window.__stOptimizePerfImages = function() {
+                            try {
+                                var msgs = document.querySelectorAll('#chat > .mes');
+                                var cutoff = Math.max(0, msgs.length - 4);
+                                for (var i = 0; i < msgs.length; i++) {
+                                    var imgs = msgs[i].getElementsByTagName('img');
+                                    var isOld = i < cutoff;
+                                    for (var j = 0; j < imgs.length; j++) {
+                                        var img = imgs[j];
+                                        if (img.decoding !== 'async') img.decoding = 'async';
+                                        if (isOld && img.getAttribute('loading') !== 'lazy') {
+                                            img.setAttribute('loading', 'lazy');
+                                        }
+                                    }
+                                }
+                            } catch (e) {}
+                        };
+                    }
+                    window.__stOptimizePerfImages();
                 })();
             """.trimIndent()
         } else {
             """
                 (function() {
+                    window.__stPerfModeActive = false;
                     var el = document.getElementById('__st_perf_mode_style');
                     if (el && el.parentNode) el.parentNode.removeChild(el);
                 })();
@@ -6660,10 +7032,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         stopBgWatchdog()
         isGeneratingInWeb = false
         cancelBackgroundReplyNotification()
-        if (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)) {
+        if (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true) || isPipKeepAliveEnabledCached) {
             KeepAliveService.start(this)
         }
         applyDisplayRefreshRate(isPerfModeEnabledCached)
+        updatePictureInPictureParams()
         if (!mainWebViewDestroyed) {
             webView.resumeTimers()
             webView.evaluateJavascript(
@@ -6681,6 +7054,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             registerTimeReceiver()
         }
         ensureFirstLaunchSettingsIfNeeded()
+        if (settingsDialog?.isShowing == true) {
+            refreshConsoleUiCallback?.invoke()
+        }
         // 若用户刚从系统“允许安装未知应用”设置页授权返回，自动继续拉起 APK 安装
         val pendingApk = pendingInstallApkFile
         if (pendingApk != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
@@ -6702,6 +7078,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
             startBgWatchdog()
         }
+        if (isInPipModeNow()) {
+            updatePipStatusText()
+        }
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
@@ -6712,7 +7091,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onStop() {
         super.onStop()
         if (!mainWebViewDestroyed &&
-            (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true) || prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true))
+            (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true) ||
+                isPipKeepAliveEnabledCached ||
+                prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true))
         ) {
             webView.resumeTimers()
         }

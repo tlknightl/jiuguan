@@ -542,6 +542,77 @@
                 </LinearLayout>
             </LinearLayout>
 
+            <!-- 小窗后台保活（画中画）：让 WebView 保持 VISIBLE/PAUSED，防止切后台被 Chromium 降频冻结 -->
+            <LinearLayout
+                android:id="@+id/cardPipKeepAlive"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingTop="11dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="11dp">
+
+                <ImageView
+                    android:id="@+id/ivPipKeepAlive"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:src="@drawable/ic_console_pip" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_marginEnd="10dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/tvPipKeepAliveTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="@string/pip_keep_alive_title"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvPipKeepAliveSubtitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="切后台自动缩为小窗，保持全力运行"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <View
+                        android:id="@+id/dotPipKeepAlive"
+                        android:layout_width="6dp"
+                        android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" />
+
+                    <TextView
+                        android:id="@+id/tvPipKeepAliveStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="已关闭"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <!-- 下方简洁分组设置列表卡片 -->
             <LinearLayout
                 android:id="@+id/cardConsoleRows"
@@ -733,7 +804,68 @@
                     android:layout_marginStart="44dp"
                     android:layout_marginEnd="14dp" />
 
-                <!-- 4. 检查更新 -->
+                <!-- 4. 后台无限制与电池白名单 -->
+                <LinearLayout
+                    android:id="@+id/rowBatteryPerfSettings"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:minHeight="50dp"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingTop="10dp"
+                    android:paddingEnd="12dp"
+                    android:paddingBottom="10dp">
+
+                    <ImageView
+                        android:id="@+id/ivRowBatteryPerf"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_console_bg" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvRowBatteryPerfTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:maxLines="1"
+                            android:text="后台无限制与电池白名单"
+                            android:textSize="13.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvRowBatteryPerfSummary"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="1dp"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:text="建议设为无限制并开启自启动"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <ImageView
+                        android:id="@+id/ivChevronBatteryPerf"
+                        android:layout_width="16dp"
+                        android:layout_height="16dp"
+                        android:src="@drawable/ic_console_chevron" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/divRow4"
+                    android:layout_width="match_parent"
+                    android:layout_height="1px"
+                    android:layout_marginStart="44dp"
+                    android:layout_marginEnd="14dp" />
+
+                <!-- 5. 检查更新 -->
                 <LinearLayout
                     android:id="@+id/rowUpdateSettings"
                     android:layout_width="match_parent"
