@@ -39,7 +39,7 @@
             android:paddingTop="2dp"
             android:paddingEnd="7dp"
             android:paddingBottom="2dp"
-            android:text="v1.4.0"
+            android:text="v1.4.1"
             android:textSize="10.5sp" />
 
         <View
@@ -471,6 +471,77 @@
                 </LinearLayout>
             </LinearLayout>
 
+            <!-- 性能模式全宽快捷开关条（性能全开：解锁高刷 + 硬件预光栅 + 去模糊 + 长对话离屏隔离） -->
+            <LinearLayout
+                android:id="@+id/cardPerformanceMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingTop="12dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="12dp">
+
+                <ImageView
+                    android:id="@+id/ivPerfMode"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:src="@drawable/ic_console_perf" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_marginEnd="10dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/tvPerfModeTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="@string/perf_mode_title"
+                        android:textSize="14sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvPerfModeSubtitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="高刷解锁 · 去模糊 · 长对话流畅加速"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <View
+                        android:id="@+id/dotPerfMode"
+                        android:layout_width="6dp"
+                        android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" />
+
+                    <TextView
+                        android:id="@+id/tvPerfModeStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="标准"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <!-- 下方简洁分组设置列表卡片 -->
             <LinearLayout
                 android:id="@+id/cardConsoleRows"
@@ -699,7 +770,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:maxLines="1"
-                        android:text="v1.4.0"
+                        android:text="v1.4.1"
                         android:textSize="11.5sp" />
 
                     <ImageView

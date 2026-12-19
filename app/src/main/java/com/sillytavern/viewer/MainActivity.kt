@@ -61,6 +61,7 @@ import android.webkit.DownloadListener
 import android.webkit.HttpAuthHandler
 import android.webkit.JavascriptInterface
 import android.webkit.MimeTypeMap
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.SslErrorHandler
 import android.webkit.URLUtil
 import android.webkit.ValueCallback
@@ -131,6 +132,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_AVOID_CUTOUT = "avoid_cutout"
         private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
+        private const val KEY_PERFORMANCE_MODE = "performance_mode"
 
         // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）
         private const val KEY_THEME_MODE = "ui_theme_mode"
@@ -248,9 +250,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
-    // 站外网页浮层（第二层 WebView）：跳转站外链接时用它打开，酒馆主页面完全不会被顶掉、返回时也不会刷新
+    // 站外网页浮层（按需懒加载第二层 WebView）：跳转站外链接时才创建，关闭后彻底销毁释放内存
     private lateinit var overlayContainer: FrameLayout
-    private lateinit var overlayWebView: WebView
+    private lateinit var overlayWebContainer: FrameLayout
+    private var overlayWebView: WebView? = null
     private lateinit var btnCloseOverlay: TextView
     private var overlayShouldClearHistoryOnBlank = false
 
@@ -284,8 +287,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var pendingInstallApkFile: File? = null
     private var updateProgressDialog: AlertDialog? = null
 
-    // 后台 AI 回复提醒防抖时间戳
+    // 后台 AI 回复提醒防抖与原生后台保活巡检状态
     private var lastReplyNotificationTime = 0L
+    @Volatile
+    private var isGeneratingInWeb = false
+    @Volatile
+    private var mainWebViewDestroyed = false
+    private var bgWatchdogRunnable: Runnable? = null
+    private var bgWatchdogStartMs = 0L
+
+    // 高频热路径内存缓存开关（避免每次触摸帧读 SharedPreferences）
+    private var isTripleTapEnabledCached = false
+    private var isPerfModeEnabledCached = false
 
     // 记录上次系统夜间模式掩码，供 configChanges 拦截 uiMode 时同步刷新主题资源
     private var lastUiNightModeMask: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
@@ -413,6 +426,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         setContentView(R.layout.activity_main)
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        isTripleTapEnabledCached = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
+        isPerfModeEnabledCached = prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
@@ -421,15 +436,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         tvBatteryIndicator = findViewById(R.id.tvBatteryIndicator)
         tvTimeIndicator = findViewById(R.id.tvTimeIndicator)
         overlayContainer = findViewById(R.id.overlayContainer)
-        overlayWebView = findViewById(R.id.overlayWebView)
+        overlayWebContainer = findViewById(R.id.overlayWebContainer)
         btnCloseOverlay = findViewById(R.id.btnCloseOverlay)
 
         // 兜底校验：至少保留一种设置呼出方式（小齿轮 / 摇一摇 / 三连击）
         ensureAtLeastOneTriggerEnabled()
 
-        // 站外网页浮层：关闭按钮 + 独立 WebView
+        // 站外网页浮层关闭按钮（第二层 WebView 延迟到首次打开外链时再创建）
         btnCloseOverlay.setOnClickListener { closeOverlayPage() }
-        setupOverlayWebView()
 
         // 1. 隐藏顶部状态栏与底部导航栏，并确保软键盘弹出时自动顶起 WebView 底部输入框（不遮挡酒馆发送栏）
         setupImmersiveFullscreenAndKeyboardResize()
@@ -482,6 +496,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         // 5. 配置 WebView（放行局域网 HTTP、DOMStorage、文件导入 onShowFileChooser、文件导出 DownloadListener & Blob 桥接）
         setupWebView()
+        applyPerformanceMode(isPerfModeEnabledCached, injectWeb = false)
 
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
         setupBackPressInterceptor()
@@ -680,7 +695,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             lastTopEdgeTouchTime = SystemClock.elapsedRealtime()
         }
 
-        if (prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false) && settingsDialog?.isShowing != true) {
+        if (isTripleTapEnabledCached && settingsDialog?.isShowing != true) {
             handleTripleTapObservation(ev)
         }
 
@@ -770,6 +785,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (!hasGear && !hasShake && !hasTripleTap) {
             prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, true).apply()
         }
+        isTripleTapEnabledCached = hasTripleTap
     }
 
     private fun updateShakeSensorRegistration() {
@@ -1302,14 +1318,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 suppressSystemBarsAfterBack()
 
                 if (isOverlayShowing()) {
-                    val history = overlayWebView.copyBackForwardList()
-                    val prevUrl = if (history.currentIndex > 0) {
-                        history.getItemAtIndex(history.currentIndex - 1)?.url
-                    } else {
-                        null
-                    }
-                    if (overlayWebView.canGoBack() && prevUrl != "about:blank") {
-                        overlayWebView.goBack()
+                    val ov = overlayWebView
+                    if (ov != null) {
+                        val history = ov.copyBackForwardList()
+                        val prevUrl = if (history.currentIndex > 0) {
+                            history.getItemAtIndex(history.currentIndex - 1)?.url
+                        } else {
+                            null
+                        }
+                        if (ov.canGoBack() && prevUrl != "about:blank") {
+                            ov.goBack()
+                        } else {
+                            closeOverlayPage()
+                        }
                     } else {
                         closeOverlayPage()
                     }
@@ -1465,23 +1486,32 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 关键在于【不触碰酒馆这个 WebView】，所以关掉浮层回来时酒馆页面还是原样、不会刷新。
      */
     private fun showOverlayPage(url: String) {
+        val ov = ensureOverlayWebView()
         overlayShouldClearHistoryOnBlank = false
         overlayContainer.visibility = View.VISIBLE
         overlayContainer.bringToFront()
-        overlayWebView.loadUrl(url)
+        ov.loadUrl(url)
     }
 
     private fun closeOverlayPage() {
         if (!isOverlayShowing()) return
         overlayContainer.visibility = View.GONE
         overlayShouldClearHistoryOnBlank = true
-        try {
-            overlayWebView.stopLoading()
-            overlayWebView.loadUrl("about:blank")
-        } catch (_: Exception) {
-        }
+        destroyOverlayWebView()
         hideSystemBars()
         ensureFirstLaunchSettingsIfNeeded()
+    }
+
+    private fun destroyOverlayWebView() {
+        val ov = overlayWebView ?: return
+        overlayWebView = null
+        try {
+            ov.stopLoading()
+            ov.loadUrl("about:blank")
+            (ov.parent as? ViewGroup)?.removeView(ov)
+            ov.destroy()
+        } catch (_: Exception) {
+        }
     }
 
     private fun scheduleTempWebViewCleanup(tempWebView: WebView, destroyedFlag: AtomicBoolean) {
@@ -1514,12 +1544,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 浮层 WebView 的独立配置：只负责浏览站外网页，绝不影响酒馆主页面
+     * 浮层 WebView 的按需懒加载初始化：仅在打开站外链接时创建，关闭即销毁，节省常驻内存与启动耗时
      */
     @SuppressLint("SetJavaScriptEnabled")
-    private fun setupOverlayWebView() {
-        disableWebViewForceDark(overlayWebView)
-        overlayWebView.settings.apply {
+    private fun ensureOverlayWebView(): WebView {
+        overlayWebView?.let { return it }
+        val ov = WebView(this)
+        ov.layoutParams = FrameLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        overlayWebContainer.removeAllViews()
+        overlayWebContainer.addView(ov)
+        disableWebViewForceDark(ov)
+        ov.settings.apply {
             javaScriptEnabled = true
             domStorageEnabled = true
             databaseEnabled = true
@@ -1532,9 +1570,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         }
 
-        overlayWebView.setBackgroundColor(0xFF0E0D12.toInt())
+        ov.setBackgroundColor(0xFF0E0D12.toInt())
 
-        overlayWebView.webViewClient = object : WebViewClient() {
+        ov.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
                 view: WebView?,
                 request: WebResourceRequest?
@@ -1555,9 +1593,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     view?.clearHistory()
                 }
             }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                destroyOverlayWebView()
+                overlayContainer.visibility = View.GONE
+                return true
+            }
         }
 
-        overlayWebView.webChromeClient = object : WebChromeClient() {
+        ov.webChromeClient = object : WebChromeClient() {
             // 浮层里的 target="_blank" / window.open 也直接在浮层内打开，不弹新窗口
             override fun onCreateWindow(
                 view: WebView?,
@@ -1573,7 +1620,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         tempView: WebView?,
                         request: WebResourceRequest?
                     ): Boolean {
-                        request?.url?.let { overlayWebView.loadUrl(it.toString()) }
+                        request?.url?.let { ov.loadUrl(it.toString()) }
                         if (destroyed.compareAndSet(false, true)) {
                             tempView?.destroy()
                         }
@@ -1587,9 +1634,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         }
 
-        overlayWebView.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
+        ov.setDownloadListener { url, userAgent, contentDisposition, mimetype, _ ->
             handleWebViewDownload(url, userAgent, contentDisposition, mimetype)
         }
+        overlayWebView = ov
+        return ov
     }
 
     /**
@@ -1647,6 +1696,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val cookieManager = CookieManager.getInstance()
         cookieManager.setAcceptCookie(true)
         cookieManager.setAcceptThirdPartyCookies(webView, true)
+        webView.setBackgroundColor(0xFF0E0D12.toInt())
+        webView.isScrollbarFadingEnabled = true
         disableWebViewForceDark(webView)
 
         // 禁用 Android 系统自带的 Autofill 自动填充框架（彻底阻止点击密码框时系统弹窗索要“设备解锁码/锁屏密码”）
@@ -1737,6 +1788,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     if (isSameHostAsTavern(parsedUri!!)) {
                         injectPasswordHelperScript()
                         injectReplyNotifyScript()
+                        injectPerformanceModeScript(isPerfModeEnabledCached)
                     }
                 }
             }
@@ -1823,6 +1875,30 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     return
                 }
                 enqueueOrShowSslDialog(handler, errorHost)
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                if (view === webView && !mainWebViewDestroyed) {
+                    mainWebViewDestroyed = true
+                    (view.parent as? ViewGroup)?.removeView(view)
+                    runCatching { view.destroy() }
+                    if (!isFinishing && !isDestroyed) {
+                        Toast.makeText(
+                            this@MainActivity,
+                            "网页渲染进程已恢复，正在重新加载酒馆…",
+                            Toast.LENGTH_SHORT
+                        ).show()
+                        mainHandler.post {
+                            if (!isFinishing && !isDestroyed) {
+                                recreate()
+                            }
+                        }
+                    }
+                }
+                return true
             }
         }
 
@@ -2901,8 +2977,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 function scanPasswordInputs() {
-                    // 已经进入酒馆主界面后彻底停止扫描，并移除任何历史残留条，避免影响扩展插件
+                    // 已经进入酒馆主界面后彻底停止并销毁监听，防止聊天流式输出期间无效 DOM 扫描拖慢性能
                     if (isInMainTavernApp()) {
+                        if (window.__stPasswordObs) {
+                            try { window.__stPasswordObs.disconnect(); } catch (e) {}
+                            window.__stPasswordObs = null;
+                        }
+                        if (window.__stPwdScanTimer) {
+                            clearTimeout(window.__stPwdScanTimer);
+                            window.__stPwdScanTimer = null;
+                        }
                         var staleBars = document.querySelectorAll('.__st_account_helper_bar');
                         for (var k = 0; k < staleBars.length; k++) {
                             if (staleBars[k].parentNode) {
@@ -2933,13 +3017,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 };
 
                 scanPasswordInputs();
-                if (!window.__stPasswordObserverAdded) {
+                if (!window.__stPasswordObserverAdded && !isInMainTavernApp()) {
                     window.__stPasswordObserverAdded = true;
-                    var obs = new MutationObserver(function() {
-                        scanPasswordInputs();
+                    window.__stPasswordObs = new MutationObserver(function() {
+                        if (window.__stPwdScanTimer) return;
+                        window.__stPwdScanTimer = setTimeout(function() {
+                            window.__stPwdScanTimer = null;
+                            scanPasswordInputs();
+                        }, 150);
                     });
                     if (document.body) {
-                        obs.observe(document.body, { childList: true, subtree: true });
+                        window.__stPasswordObs.observe(document.body, { childList: true, subtree: true });
                     }
                 }
             })();
@@ -3720,6 +3808,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val dotTileBackNav = dialogView.findViewById<View>(R.id.dotTileBackNav)
         val tvTileBackNavStatus = dialogView.findViewById<TextView>(R.id.tvTileBackNavStatus)
 
+        val cardPerformanceMode = dialogView.findViewById<LinearLayout>(R.id.cardPerformanceMode)
+        val ivPerfMode = dialogView.findViewById<ImageView>(R.id.ivPerfMode)
+        val tvPerfModeTitle = dialogView.findViewById<TextView>(R.id.tvPerfModeTitle)
+        val tvPerfModeSubtitle = dialogView.findViewById<TextView>(R.id.tvPerfModeSubtitle)
+        val dotPerfMode = dialogView.findViewById<View>(R.id.dotPerfMode)
+        val tvPerfModeStatus = dialogView.findViewById<TextView>(R.id.tvPerfModeStatus)
+
         val cardConsoleRows = dialogView.findViewById<LinearLayout>(R.id.cardConsoleRows)
         val rowNotifySettings = dialogView.findViewById<LinearLayout>(R.id.rowNotifySettings)
         val ivRowNotify = dialogView.findViewById<ImageView>(R.id.ivRowNotify)
@@ -4053,6 +4148,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 statusText = if (backNav) "已开启" else "已关闭"
             )
 
+            val perfOn = isPerfModeEnabledCached
+            cardPerformanceMode.background = palette.roundedCard(
+                fillColor = if (perfOn) palette.surfaceTileActive else palette.surfaceTile,
+                strokeColor = if (perfOn) palette.borderActive else palette.borderSubtle,
+                strokePx = dp(1),
+                radiusPx = dpF(14)
+            )
+            ivPerfMode.setColorFilter(if (perfOn) palette.accent else palette.textSecondary)
+            tvPerfModeTitle.setTextColor(palette.textPrimary)
+            tvPerfModeSubtitle.text = if (perfOn) {
+                "性能全开 · 高刷与渲染加速生效中"
+            } else {
+                "高刷解锁 · 去模糊 · 长对话流畅加速"
+            }
+            tvPerfModeSubtitle.setTextColor(palette.textSecondary)
+            dotPerfMode.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(if (perfOn) palette.statusOn else palette.statusOff)
+            }
+            tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
+            tvPerfModeStatus.setTextColor(if (perfOn) palette.accent else palette.textSecondary)
+
             tvRowNotifySummary.text = if (!bgNotify) {
                 "已关闭（点此开启或配置通知方式与震动）"
             } else {
@@ -4145,6 +4262,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.edit().putBoolean(KEY_BACK_IN_PAGE_NAV, next).apply()
             renderConsoleUiState()
             val msgRes = if (next) R.string.back_in_page_enabled else R.string.back_in_page_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+
+        cardPerformanceMode.setOnClickListener {
+            val next = !prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
+            prefs.edit().putBoolean(KEY_PERFORMANCE_MODE, next).apply()
+            applyPerformanceMode(next, injectWeb = true)
+            renderConsoleUiState()
+            val msgRes = if (next) R.string.perf_mode_enabled else R.string.perf_mode_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
 
@@ -4660,6 +4786,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         swTriple.setOnCheckedChangeListener { _, isChecked ->
             if (reverting || rejectIfNoneLeft(swTriple, isChecked)) return@setOnCheckedChangeListener
+            isTripleTapEnabledCached = isChecked
             prefs.edit().putBoolean(KEY_TRIGGER_TRIPLE_TAP, isChecked).apply()
             onChanged()
         }
@@ -4983,9 +5110,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.4.0" } ?: "1.4.0"
+            info.versionName?.trim()?.ifEmpty { "1.4.1" } ?: "1.4.1"
         } catch (_: Exception) {
-            "1.4.0"
+            "1.4.1"
         }
     }
 
@@ -5649,17 +5776,191 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      */
     inner class ReplyNotifyBridge {
         @JavascriptInterface
+        fun onGenerationStateChanged(generating: Boolean) {
+            isGeneratingInWeb = generating
+            if (generating && !isActivityResumed && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+                mainHandler.post { startBgWatchdog() }
+            }
+        }
+
+        @JavascriptInterface
         fun onReplyFinished(characterName: String?) {
+            isGeneratingInWeb = false
             runOnUiThread {
                 if (!prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) return@runOnUiThread
                 // 仅在 App 切到后台或息屏时弹出系统提醒，前台正在看屏幕时不打扰
                 if (isActivityResumed) return@runOnUiThread
                 val now = SystemClock.elapsedRealtime()
-                if (now - lastReplyNotificationTime < 2500L) return@runOnUiThread
+                if (now - lastReplyNotificationTime < 2000L) return@runOnUiThread
                 lastReplyNotificationTime = now
                 showBackgroundReplyNotification(characterName)
             }
         }
+    }
+
+    /**
+     * 原生后台巡检脉冲（由 KeepAliveService + WakeLock 保障不被 Chromium 节流）：
+     * 解决部分 Android WebView 在 Activity onStop 后暂停 JS setTimeout/setInterval 导致切后台不提醒、切回来才触发的问题。
+     */
+    private fun startBgWatchdog() {
+        if (bgWatchdogRunnable != null) return
+        if (!prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) return
+        bgWatchdogStartMs = SystemClock.elapsedRealtime()
+        val task = object : Runnable {
+            override fun run() {
+                if (isActivityResumed || isFinishing || isDestroyed || mainWebViewDestroyed) {
+                    stopBgWatchdog()
+                    return
+                }
+                if (!prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+                    stopBgWatchdog()
+                    return
+                }
+                val elapsed = SystemClock.elapsedRealtime() - bgWatchdogStartMs
+                // 空闲状态下最长巡检 15 分钟以节省电量；若正在生成则持续跟进直至回复完成
+                if (!isGeneratingInWeb && elapsed > 900_000L) {
+                    stopBgWatchdog()
+                    return
+                }
+                try {
+                    webView.resumeTimers()
+                    webView.evaluateJavascript(
+                        "window.__stBgWatchdogCheck && window.__stBgWatchdogCheck();",
+                        null
+                    )
+                } catch (_: Exception) {
+                }
+                val nextDelay = if (isGeneratingInWeb) 1800L else 3000L
+                mainHandler.postDelayed(this, nextDelay)
+            }
+        }
+        bgWatchdogRunnable = task
+        mainHandler.postDelayed(task, 1800L)
+    }
+
+    private fun stopBgWatchdog() {
+        bgWatchdogRunnable?.let { mainHandler.removeCallbacks(it) }
+        bgWatchdogRunnable = null
+    }
+
+    /**
+     * 性能模式（原生层 + WebView 渲染加速层）：
+     * - 解锁屏幕当前分辨率下的最高刷新率（90/120/144Hz）；
+     * - 开启 WebView 离屏图块预光栅化、禁用过卷拉伸重绘与浮标软件阴影开销；
+     * - 注入轻量 CSS 去除高耗 GPU 的 backdrop-filter 模糊，并对离屏历史消息启用 content-visibility 隔离，显著降低长对话卡顿。
+     */
+    private fun applyPerformanceMode(enabled: Boolean, injectWeb: Boolean) {
+        isPerfModeEnabledCached = enabled
+        applyDisplayRefreshRate(enabled)
+        if (!mainWebViewDestroyed) {
+            try {
+                webView.settings.offscreenPreRaster = enabled
+                webView.overScrollMode = if (enabled) {
+                    View.OVER_SCROLL_NEVER
+                } else {
+                    View.OVER_SCROLL_IF_CONTENT_SCROLLS
+                }
+                webView.isScrollbarFadingEnabled = true
+            } catch (_: Exception) {
+            }
+        }
+        // 性能模式下去掉小浮标的阴影模糊半径，减少每分钟刷新的软件光栅化开销
+        val shadowRadius = if (enabled) 0f else 2f
+        val shadowColor = if (enabled) Color.TRANSPARENT else 0xCC000000.toInt()
+        tvBatteryIndicator.setShadowLayer(shadowRadius, 0f, if (enabled) 0f else 1f, shadowColor)
+        tvTimeIndicator.setShadowLayer(shadowRadius, 0f, if (enabled) 0f else 1f, shadowColor)
+
+        if (injectWeb && !mainWebViewDestroyed) {
+            injectPerformanceModeScript(enabled)
+        }
+    }
+
+    private fun applyDisplayRefreshRate(highRefresh: Boolean) {
+        try {
+            val attrs = window.attributes
+            if (!highRefresh) {
+                if (attrs.preferredDisplayModeId != 0) {
+                    attrs.preferredDisplayModeId = 0
+                    window.attributes = attrs
+                }
+                return
+            }
+            val display = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                this.display
+            } else {
+                @Suppress("DEPRECATION")
+                windowManager.defaultDisplay
+            } ?: return
+            val curMode = display.mode
+            val bestMode = display.supportedModes
+                .filter {
+                    it.physicalWidth == curMode.physicalWidth &&
+                        it.physicalHeight == curMode.physicalHeight
+                }
+                .maxByOrNull { it.refreshRate }
+                ?: display.supportedModes.maxByOrNull { it.refreshRate }
+                ?: return
+            if (attrs.preferredDisplayModeId != bestMode.modeId) {
+                attrs.preferredDisplayModeId = bestMode.modeId
+                window.attributes = attrs
+            }
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun injectPerformanceModeScript(enabled: Boolean) {
+        val css = """
+            *, *::before, *::after {
+                backdrop-filter: none !important;
+                -webkit-backdrop-filter: none !important;
+                transition-duration: 0.05s !important;
+                scroll-behavior: auto !important;
+            }
+            #chat {
+                overscroll-behavior-y: contain !important;
+                -webkit-overflow-scrolling: touch !important;
+            }
+            #chat > .mes {
+                contain: layout style !important;
+                box-shadow: none !important;
+            }
+            #chat > .mes:not(:nth-last-child(-n+6)) {
+                content-visibility: auto !important;
+                contain-intrinsic-size: 1px 180px !important;
+                contain-intrinsic-size: auto 180px !important;
+            }
+        """.trimIndent()
+        val js = if (enabled) {
+            val quotedCss = JSONObject.quote(css)
+            """
+                (function() {
+                    var id = '__st_perf_mode_style';
+                    var el = document.getElementById(id);
+                    if (!el) {
+                        el = document.createElement('style');
+                        el.id = id;
+                        (document.head || document.documentElement).appendChild(el);
+                    }
+                    el.textContent = $quotedCss;
+                })();
+            """.trimIndent()
+        } else {
+            """
+                (function() {
+                    var el = document.getElementById('__st_perf_mode_style');
+                    if (el && el.parentNode) el.parentNode.removeChild(el);
+                })();
+            """.trimIndent()
+        }
+        try {
+            webView.evaluateJavascript(js, null)
+        } catch (_: Exception) {
+        }
+    }
+
+    override fun onAttachedToWindow() {
+        super.onAttachedToWindow()
+        applyDisplayRefreshRate(isPerfModeEnabledCached)
     }
 
     private fun resolveChannelIdForMode(mode: Int, vibrate: Boolean): String {
@@ -5855,10 +6156,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 注入后台防冻结渲染垫片 + SillyTavern 生成状态多路监听器：
-     * 1. 解决切后台/息屏后 Chromium 暂停 requestAnimationFrame 导致流式文本卡住、切屏回来才开始渲染的问题；
-     * 2. 同时监听 DOM（#mes_stop / .generating / #chat）与 fetch 生成请求，并在切换聊天时正确重置消息基线；
-     * 3. 生成完毕后回调原生按用户配置的通知方式与震动开关进行提醒。
+     * 注入后台防冻结渲染垫片 + SillyTavern 原生事件与低开销生成状态监听器：
+     * 1. 优先挂载 SillyTavern.getContext().eventSource（零 DOM 轮询开销，精确捕获新回复、重生成、续写与群聊）；
+     * 2. 移除全局 document.body 属性监听与 getBoundingClientRect() 强制同步回流，彻底消除长对话打字/滑动卡顿；
+     * 3. 后台完成时同步立即回调原生，不经会被 Chromium 节流的 JS setTimeout；并暴露 __stBgWatchdogCheck 供原生巡检兜底。
      */
     private fun injectReplyNotifyScript() {
         val initBgJs = if (isActivityResumed) "false" else "true"
@@ -5901,6 +6202,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     window.__stEnterBackground = function() {
                         window.__stInBackground = true;
                         flushPendingNativeRafToTimers();
+                        if (window.__stSyncBgTransition) window.__stSyncBgTransition();
                     };
 
                     window.__stEnterForeground = function() {
@@ -5963,33 +6265,56 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                 var bootTime = Date.now();
                 var wasGenerating = false;
+                var eventGenActive = false;
+                var userAbortedGen = false;
                 var activeGenFetches = 0;
-                var settleTimer = null;
-                var pollTimer = null;
-                var lastKnownAiMesId = -1;
+                var streamStartedAt = 0;
+                var checkTimer = null;
                 var lastNotifiedKey = '';
+                var lastGeneratingSent = null;
+                var eventSourceHooked = false;
+                var obsBound = false;
+                var domCheckCount = 0;
 
-                function isElementVisible(el) {
-                    if (!el) return false;
-                    var style = window.getComputedStyle(el);
-                    if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') {
+                function inBackground() {
+                    return !!(window.__stInBackground || document.hidden);
+                }
+
+                function notifyNativeGenerating(flag) {
+                    if (lastGeneratingSent === flag) return;
+                    lastGeneratingSent = flag;
+                    try {
+                        if (window.STReplyNotifyBridge && window.STReplyNotifyBridge.onGenerationStateChanged) {
+                            window.STReplyNotifyBridge.onGenerationStateChanged(!!flag);
+                        }
+                    } catch (e) {}
+                }
+
+                // 零回流可见性判断：严禁在热路径调用 getBoundingClientRect()（后台会返回 0 且导致强制同步排版卡顿）
+                function isStopButtonActive(stopBtn) {
+                    if (!stopBtn) return false;
+                    if (stopBtn.classList && stopBtn.classList.contains('displayNone')) return false;
+                    var inlineDisplay = stopBtn.style ? stopBtn.style.display : '';
+                    if (inlineDisplay === 'none') return false;
+                    if (inlineDisplay && inlineDisplay !== 'none') return true;
+                    try {
+                        var cs = window.getComputedStyle(stopBtn);
+                        return !!(cs && cs.display !== 'none' && cs.visibility !== 'hidden');
+                    } catch (e) {
                         return false;
                     }
-                    var rect = el.getBoundingClientRect();
-                    return rect.width > 0 && rect.height > 0;
                 }
 
                 function isGeneratingNow() {
+                    if (eventGenActive) return true;
                     if (!document.getElementById('chat')) return false;
                     var stopBtn = document.getElementById('mes_stop');
-                    if (stopBtn && isElementVisible(stopBtn)) return true;
+                    if (stopBtn && isStopButtonActive(stopBtn)) return true;
                     if (document.body && document.body.classList.contains('generating')) return true;
                     var sendForm = document.getElementById('send_form');
                     if (sendForm && sendForm.classList.contains('generating')) return true;
                     var sendBtn = document.getElementById('send_but');
-                    if (sendBtn && (sendBtn.classList.contains('displayNone') || window.getComputedStyle(sendBtn).display === 'none')) {
-                        if (stopBtn) return true;
-                    }
+                    if (stopBtn && sendBtn && sendBtn.classList.contains('displayNone')) return true;
                     return false;
                 }
 
@@ -6010,70 +6335,199 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         mesId: isNaN(mesId) ? -1 : mesId,
                         swipeId: swipeId,
                         chName: chName,
-                        textLen: textLen
+                        textLen: textLen,
+                        sig: (isNaN(mesId) ? -1 : mesId) + '|' + swipeId + '|' + textLen
                     };
                 }
 
                 function syncBaselineFromDom() {
                     var info = getLastAiMessageInfo();
-                    if (info && info.mesId >= 0) {
-                        lastKnownAiMesId = info.mesId;
-                        lastNotifiedKey = info.mesId + '|' + info.swipeId + '|' + info.textLen;
-                    } else {
-                        lastKnownAiMesId = -1;
-                        lastNotifiedKey = '';
-                    }
+                    lastNotifiedKey = info ? info.sig : '';
                 }
 
-                function emitReplyFinishedIfNeeded() {
-                    if (isGeneratingNow() || activeGenFetches > 0) return;
+                function emitReplyFinishedIfNeeded(forceFromEvent, fallbackName) {
+                    if (!forceFromEvent && (isGeneratingNow() || activeGenFetches > 0)) return false;
+                    if (userAbortedGen) {
+                        syncBaselineFromDom();
+                        return false;
+                    }
                     var info = getLastAiMessageInfo();
-                    if (!info || info.textLen === 0) return;
-                    var sig = info.mesId + '|' + info.swipeId + '|' + info.textLen;
-                    if (sig === lastNotifiedKey) return;
-                    lastNotifiedKey = sig;
-                    lastKnownAiMesId = info.mesId;
-                    if (window.STReplyNotifyBridge) {
-                        window.STReplyNotifyBridge.onReplyFinished(info.chName || '');
+                    if (info && info.textLen > 0) {
+                        if (!forceFromEvent && info.sig === lastNotifiedKey) return false;
+                        if (forceFromEvent && info.sig === lastNotifiedKey && (Date.now() - bootTime < 3000)) return false;
+                        lastNotifiedKey = info.sig;
+                        if (window.STReplyNotifyBridge) {
+                            window.STReplyNotifyBridge.onReplyFinished(info.chName || fallbackName || '');
+                        }
+                        return true;
                     }
+                    if (forceFromEvent && window.STReplyNotifyBridge) {
+                        window.STReplyNotifyBridge.onReplyFinished(fallbackName || '');
+                        return true;
+                    }
+                    return false;
                 }
 
-                function stopPolling() {
-                    if (pollTimer) {
-                        clearInterval(pollTimer);
-                        pollTimer = null;
+                function checkGenerationState(allowImmediateBgNotify) {
+                    // SSE 流启动后 1.5s 若 DOM/eventSource 仍未接管，自动释放 activeGenFetches 防卡死
+                    if (activeGenFetches > 0 && streamStartedAt > 0 && (Date.now() - streamStartedAt > 4000)) {
+                        if (!isGeneratingNow()) {
+                            activeGenFetches = 0;
+                            streamStartedAt = 0;
+                        }
                     }
-                }
 
-                function ensurePolling() {
-                    if (!pollTimer) {
-                        pollTimer = setInterval(checkGenerationState, 800);
-                    }
-                }
-
-                function checkGenerationState() {
                     var generating = isGeneratingNow() || activeGenFetches > 0;
+                    notifyNativeGenerating(generating);
+
                     if (generating) {
                         wasGenerating = true;
-                        if (settleTimer) {
-                            clearTimeout(settleTimer);
-                            settleTimer = null;
-                        }
-                        ensurePolling();
                         return;
                     }
 
                     if (wasGenerating && !generating) {
                         wasGenerating = false;
-                        stopPolling();
-                        if (settleTimer) clearTimeout(settleTimer);
-                        settleTimer = setTimeout(function() {
-                            emitReplyFinishedIfNeeded();
-                        }, 500);
+                        streamStartedAt = 0;
+                        if (allowImmediateBgNotify || inBackground()) {
+                            // 后台模式立即同步通知原生，绝不放在会被 Chromium 节流的 JS setTimeout 里
+                            emitReplyFinishedIfNeeded(false, '');
+                        } else {
+                            syncBaselineFromDom();
+                        }
+                        userAbortedGen = false;
+                        return;
+                    }
+
+                    // 前台空闲时同步更新消息基线（支持切换聊天/重开窗口后不误报）
+                    if (!inBackground()) {
+                        syncBaselineFromDom();
                     }
                 }
 
-                // 2. 监听生成类 fetch 请求，避免“点发送后瞬间切后台”漏掉开始态或非流式快速完成
+                function scheduleCheck() {
+                    if (checkTimer) return;
+                    if (inBackground() && wasGenerating) {
+                        checkGenerationState(true);
+                        return;
+                    }
+                    checkTimer = setTimeout(function() {
+                        checkTimer = null;
+                        checkGenerationState(false);
+                    }, 180);
+                }
+
+                window.__stSyncBgTransition = function() {
+                    var generating = isGeneratingNow() || activeGenFetches > 0;
+                    if (generating) {
+                        wasGenerating = true;
+                        userAbortedGen = false;
+                    }
+                    notifyNativeGenerating(generating);
+                };
+
+                // 供原生 Handler + WakeLock 定期唤醒调用，彻底突破 Chromium 后台定时器冻结
+                window.__stBgWatchdogCheck = function() {
+                    var generating = isGeneratingNow() || activeGenFetches > 0;
+                    if (generating) {
+                        wasGenerating = true;
+                        notifyNativeGenerating(true);
+                        return;
+                    }
+                    notifyNativeGenerating(false);
+                    if (wasGenerating) {
+                        wasGenerating = false;
+                        streamStartedAt = 0;
+                        emitReplyFinishedIfNeeded(false, '');
+                        userAbortedGen = false;
+                        return;
+                    }
+                    // 兜底：覆盖快速非流式回复、Swipe、重生成、续写（只要签名发生变化且非用户手动停止）
+                    if (Date.now() - bootTime >= 3500 && !userAbortedGen) {
+                        var info = getLastAiMessageInfo();
+                        if (info && info.textLen > 0 && lastNotifiedKey !== '' && info.sig !== lastNotifiedKey) {
+                            emitReplyFinishedIfNeeded(false, '');
+                        }
+                    }
+                };
+
+                // 2. 优先挂载 SillyTavern 原生 eventSource（精准、零 DOM 监听开销）
+                function tryHookSillyTavernEvents() {
+                    if (eventSourceHooked) return true;
+                    try {
+                        var st = window.SillyTavern;
+                        if (!st || typeof st.getContext !== 'function') return false;
+                        var ctx = st.getContext();
+                        if (!ctx || !ctx.eventSource || !ctx.event_types) return false;
+                        var es = ctx.eventSource;
+                        var et = ctx.event_types;
+                        eventSourceHooked = true;
+
+                        if (et.GENERATION_STARTED) {
+                            es.on(et.GENERATION_STARTED, function() {
+                                userAbortedGen = false;
+                                eventGenActive = true;
+                                wasGenerating = true;
+                                notifyNativeGenerating(true);
+                            });
+                        }
+                        if (et.GENERATION_STOPPED) {
+                            es.on(et.GENERATION_STOPPED, function() {
+                                userAbortedGen = true;
+                                eventGenActive = false;
+                                activeGenFetches = 0;
+                                wasGenerating = false;
+                                notifyNativeGenerating(false);
+                                syncBaselineFromDom();
+                            });
+                        }
+                        if (et.GENERATION_ENDED) {
+                            es.on(et.GENERATION_ENDED, function() {
+                                eventGenActive = false;
+                                activeGenFetches = 0;
+                                wasGenerating = false;
+                                notifyNativeGenerating(false);
+                                if (inBackground()) {
+                                    emitReplyFinishedIfNeeded(true, '');
+                                } else {
+                                    syncBaselineFromDom();
+                                }
+                                userAbortedGen = false;
+                            });
+                        }
+                        if (et.MESSAGE_RECEIVED) {
+                            es.on(et.MESSAGE_RECEIVED, function() {
+                                if (inBackground() && !userAbortedGen) {
+                                    emitReplyFinishedIfNeeded(false, '');
+                                }
+                            });
+                        }
+                        if (et.CHAT_CHANGED) {
+                            es.on(et.CHAT_CHANGED, function() {
+                                eventGenActive = false;
+                                activeGenFetches = 0;
+                                wasGenerating = false;
+                                userAbortedGen = false;
+                                notifyNativeGenerating(false);
+                                syncBaselineFromDom();
+                            });
+                        }
+                        return true;
+                    } catch (e) {
+                        return false;
+                    }
+                }
+
+                if (!tryHookSillyTavernEvents()) {
+                    var hookRetries = 0;
+                    var hookInterval = setInterval(function() {
+                        hookRetries++;
+                        if (tryHookSillyTavernEvents() || hookRetries >= 20) {
+                            clearInterval(hookInterval);
+                        }
+                    }, 1000);
+                }
+
+                // 3. 轻量 fetch 生成请求兜底（正确区分 SSE 流式与非流式）
                 if (!window.__stFetchNotifyPatched && typeof window.fetch === 'function') {
                     window.__stFetchNotifyPatched = true;
                     var origFetch = window.fetch.bind(window);
@@ -6095,22 +6549,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             return origFetch.apply(window, arguments);
                         }
 
+                        userAbortedGen = false;
                         activeGenFetches++;
                         wasGenerating = true;
-                        ensurePolling();
-
-                        function onFetchSettled() {
-                            if (activeGenFetches > 0) activeGenFetches--;
-                            setTimeout(function() {
-                                checkGenerationState();
-                            }, 180);
-                        }
+                        notifyNativeGenerating(true);
 
                         return origFetch.apply(window, arguments).then(function(res) {
-                            onFetchSettled();
+                            var ct = '';
+                            try { ct = (res && res.headers && res.headers.get('content-type')) || ''; } catch (e) {}
+                            if (/event-stream/i.test(ct)) {
+                                // SSE 流刚开始返回响应头，不要立刻判为生成结束，交由 eventSource/DOM/watchdog 跟进
+                                streamStartedAt = Date.now();
+                                if (activeGenFetches > 0) activeGenFetches--;
+                            } else {
+                                if (activeGenFetches > 0) activeGenFetches--;
+                                scheduleCheck();
+                            }
                             return res;
                         }, function(err) {
-                            onFetchSettled();
+                            if (activeGenFetches > 0) activeGenFetches--;
+                            scheduleCheck();
                             throw err;
                         });
                     };
@@ -6119,37 +6577,39 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 syncBaselineFromDom();
                 setTimeout(syncBaselineFromDom, 2500);
 
-                var observer = new MutationObserver(function() {
-                    checkGenerationState();
+                // 4. 精准小范围 MutationObserver（彻底取消 document.body subtree attributes 监听，避免卡顿）
+                function bindTargetedObservers() {
+                    if (obsBound) return true;
+                    var chat = document.getElementById('chat');
+                    var stopBtn = document.getElementById('mes_stop');
+                    if (!chat && !stopBtn) return false;
+                    obsBound = true;
 
-                    // 前台空闲时同步更新消息基线（支持切换为更短的新聊天时回落 mesId）
-                    if (!window.__stInBackground && !document.hidden) {
-                        if (!wasGenerating && !isGeneratingNow() && activeGenFetches === 0) {
-                            syncBaselineFromDom();
-                        }
-                        return;
+                    var targetObs = new MutationObserver(scheduleCheck);
+                    if (stopBtn) {
+                        targetObs.observe(stopBtn, { attributes: true, attributeFilter: ['style', 'class'] });
                     }
-
-                    // 后台非流式极速回复兜底：页面加载满 4 秒后出现新 AI 消息并稳定 1.2 秒也触发提醒
-                    if (Date.now() - bootTime < 4000) return;
-                    if (!wasGenerating && !isGeneratingNow() && activeGenFetches === 0) {
-                        var info = getLastAiMessageInfo();
-                        if (info && lastKnownAiMesId >= 0 && info.mesId === lastKnownAiMesId + 1 && info.textLen > 0) {
-                            if (settleTimer) clearTimeout(settleTimer);
-                            settleTimer = setTimeout(function() {
-                                emitReplyFinishedIfNeeded();
-                            }, 1200);
-                        }
+                    if (document.body) {
+                        targetObs.observe(document.body, { attributes: true, attributeFilter: ['class'] });
                     }
-                });
+                    var sendForm = document.getElementById('send_form');
+                    if (sendForm) {
+                        targetObs.observe(sendForm, { attributes: true, attributeFilter: ['class'] });
+                    }
+                    if (chat) {
+                        targetObs.observe(chat, { childList: true });
+                    }
+                    return true;
+                }
 
-                if (document.body) {
-                    observer.observe(document.body, {
-                        childList: true,
-                        subtree: true,
-                        attributes: true,
-                        attributeFilter: ['style', 'class']
+                if (!bindTargetedObservers() && document.body) {
+                    var bootObs = new MutationObserver(function() {
+                        domCheckCount++;
+                        if (bindTargetedObservers() || domCheckCount > 40) {
+                            try { bootObs.disconnect(); } catch (e) {}
+                        }
                     });
+                    bootObs.observe(document.body, { childList: true, subtree: true });
                 }
             })();
         """.trimIndent()
@@ -6197,12 +6657,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onResume() {
         super.onResume()
         isActivityResumed = true
+        stopBgWatchdog()
+        isGeneratingInWeb = false
         cancelBackgroundReplyNotification()
-        webView.resumeTimers()
-        webView.evaluateJavascript(
-            "window.__stEnterForeground ? window.__stEnterForeground() : (window.__stInBackground = false);",
-            null
-        )
+        if (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)) {
+            KeepAliveService.start(this)
+        }
+        applyDisplayRefreshRate(isPerfModeEnabledCached)
+        if (!mainWebViewDestroyed) {
+            webView.resumeTimers()
+            webView.evaluateJavascript(
+                "window.__stEnterForeground ? window.__stEnterForeground() : (window.__stInBackground = false);",
+                null
+            )
+        }
         hideSystemBars()
         updateShakeSensorRegistration()
         if (prefs.getBoolean(KEY_SHOW_BATTERY, true)) {
@@ -6224,11 +6692,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     override fun onPause() {
         isActivityResumed = false
-        webView.resumeTimers()
-        webView.evaluateJavascript(
-            "window.__stEnterBackground ? window.__stEnterBackground() : (window.__stInBackground = true);",
-            null
-        )
+        if (!mainWebViewDestroyed) {
+            webView.resumeTimers()
+            webView.evaluateJavascript(
+                "window.__stEnterBackground ? window.__stEnterBackground() : (window.__stInBackground = true);",
+                null
+            )
+        }
+        if (prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+            startBgWatchdog()
+        }
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
@@ -6236,8 +6709,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         super.onPause()
     }
 
+    override fun onStop() {
+        super.onStop()
+        if (!mainWebViewDestroyed &&
+            (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true) || prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true))
+        ) {
+            webView.resumeTimers()
+        }
+    }
+
     override fun onDestroy() {
         isActivityDestroying = true
+        stopBgWatchdog()
         mainHandler.removeCallbacksAndMessages(null)
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
@@ -6260,13 +6743,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         activeUpdateErrorDialog?.dismiss()
         activeSslDialog?.dismiss()
 
-        (overlayWebView.parent as? ViewGroup)?.removeView(overlayWebView)
-        overlayWebView.stopLoading()
-        overlayWebView.destroy()
+        destroyOverlayWebView()
 
-        (webView.parent as? ViewGroup)?.removeView(webView)
-        webView.stopLoading()
-        webView.destroy()
+        if (!mainWebViewDestroyed) {
+            mainWebViewDestroyed = true
+            runCatching {
+                (webView.parent as? ViewGroup)?.removeView(webView)
+                webView.stopLoading()
+                webView.destroy()
+            }
+        }
         super.onDestroy()
     }
 }

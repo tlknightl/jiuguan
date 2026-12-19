@@ -4,6 +4,7 @@
         <item name="android:windowNoTitle">true</item>
         <item name="android:windowActionBar">false</item>
         <item name="android:windowContentOverlay">@null</item>
+        <item name="android:windowBackground">#0E0D12</item>
         <!-- 透明状态栏与透明导航栏，仅由代码隐藏顶部状态栏，不将底部导航栏设为沉浸隐藏，从而彻底切断侧滑/三键触发顶栏弹出 -->
         <item name="android:statusBarColor">@android:color/transparent</item>
         <item name="android:navigationBarColor">@android:color/transparent</item>

@@ -8,6 +8,7 @@ import android.app.Service
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ServiceInfo
+import android.net.wifi.WifiManager
 import android.os.Build
 import android.os.IBinder
 import android.os.PowerManager
@@ -54,6 +55,7 @@ class KeepAliveService : Service() {
     }
 
     private var wakeLock: PowerManager.WakeLock? = null
+    private var wifiLock: WifiManager.WifiLock? = null
 
     override fun onCreate() {
         super.onCreate()
@@ -93,7 +95,7 @@ class KeepAliveService : Service() {
         }
 
         acquireWakeLock()
-        return START_NOT_STICKY
+        return START_STICKY
     }
 
     private fun createNotificationChannel() {
@@ -135,17 +137,37 @@ class KeepAliveService : Service() {
     }
 
     private fun acquireWakeLock() {
-        if (wakeLock?.isHeld == true) return
-        try {
-            val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
-            wakeLock = powerManager
-                .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
-                .apply {
-                    setReferenceCounted(false)
-                    acquire()
+        if (wakeLock?.isHeld != true) {
+            try {
+                val powerManager = getSystemService(Context.POWER_SERVICE) as PowerManager
+                wakeLock = powerManager
+                    .newWakeLock(PowerManager.PARTIAL_WAKE_LOCK, WAKE_LOCK_TAG)
+                    .apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
+            } catch (_: Exception) {
+                wakeLock = null
+            }
+        }
+        if (wifiLock?.isHeld != true) {
+            try {
+                val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+                if (wifiManager != null) {
+                    val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+                        WifiManager.WIFI_MODE_FULL_LOW_LATENCY
+                    } else {
+                        @Suppress("DEPRECATION")
+                        WifiManager.WIFI_MODE_FULL_HIGH_PERF
+                    }
+                    wifiLock = wifiManager.createWifiLock(mode, WAKE_LOCK_TAG).apply {
+                        setReferenceCounted(false)
+                        acquire()
+                    }
                 }
-        } catch (_: Exception) {
-            wakeLock = null
+            } catch (_: Exception) {
+                wifiLock = null
+            }
         }
     }
 
@@ -154,7 +176,12 @@ class KeepAliveService : Service() {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {
         }
+        try {
+            wifiLock?.let { if (it.isHeld) it.release() }
+        } catch (_: Exception) {
+        }
         wakeLock = null
+        wifiLock = null
         super.onDestroy()
     }
 

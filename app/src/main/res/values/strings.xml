@@ -62,4 +62,7 @@
     <string name="theme_switch_light_toast">已切换为浅色面板（长按可恢复跟随系统）</string>
     <string name="theme_switch_system_toast">已恢复跟随系统深浅色</string>
     <string name="theme_toggle_desc">切换设置面板深浅色</string>
+    <string name="perf_mode_title">性能模式</string>
+    <string name="perf_mode_enabled">已开启性能全开模式（高刷解锁 · 去模糊 · 长对话渲染加速）</string>
+    <string name="perf_mode_disabled">已切换为标准模式（基础优化仍保持开启）</string>
 </resources>

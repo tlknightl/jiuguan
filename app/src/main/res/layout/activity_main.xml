@@ -2,8 +2,7 @@
 <FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
     android:id="@+id/rootContainer"
     android:layout_width="match_parent"
-    android:layout_height="match_parent"
-    android:background="#0E0D12">
+    android:layout_height="match_parent">
 
     <WebView
         android:id="@+id/webView"
@@ -70,7 +69,7 @@
         android:textSize="10sp"
         android:visibility="gone" />
 
-    <!-- 站外网页浮层：单独的第二层 WebView，避免跳转把酒馆主页面顶掉导致返回时刷新 -->
+    <!-- 站外网页浮层：按需懒加载第二层 WebView，避免空闲时常驻双 WebView 占内存 -->
     <FrameLayout
         android:id="@+id/overlayContainer"
         android:layout_width="match_parent"
@@ -78,8 +77,8 @@
         android:background="#0E0D12"
         android:visibility="gone">
 
-        <WebView
-            android:id="@+id/overlayWebView"
+        <FrameLayout
+            android:id="@+id/overlayWebContainer"
             android:layout_width="match_parent"
             android:layout_height="match_parent" />
 
