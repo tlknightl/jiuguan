@@ -1,0 +1,273 @@
+name: Custom Build APK
+
+on:
+  workflow_dispatch:
+    inputs:
+      icon_url:
+        description: '图标图片直链 (http/https，留空则保留默认豆包图标)'
+        required: false
+        default: ''
+        type: string
+      app_name:
+        description: '自定义桌面名称 (留空则保留默认 豆包)'
+        required: false
+        default: ''
+        type: string
+      icon_bg:
+        description: '图标底色 (#RRGGBB 或 auto 自动取色，留空默认 #FFFFFF)'
+        required: false
+        default: '#FFFFFF'
+        type: string
+      icon_scale:
+        description: '图标裁切方式 (safe=留安全区防圆角裁边, full=铺满)'
+        required: false
+        default: 'safe'
+        type: choice
+        options:
+          - safe
+          - full
+      app_id_suffix:
+        description: '可选包名后缀 (仅字母数字，填写后可与原版共存；留空则覆盖原版)'
+        required: false
+        default: ''
+        type: string
+
+jobs:
+  custom-build-apk:
+    name: Build Custom APK
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Pillow
+        run: python -m pip install --quiet Pillow
+
+      - name: Apply Custom Icon, Name & Package Suffix
+        env:
+          ICON_URL: ${{ inputs.icon_url }}
+          APP_NAME: ${{ inputs.app_name }}
+          ICON_BG: ${{ inputs.icon_bg }}
+          ICON_SCALE: ${{ inputs.icon_scale }}
+          APP_ID_SUFFIX: ${{ inputs.app_id_suffix }}
+        run: |
+          python - <<'PY'
+          import io
+          import os
+          import re
+          import socket
+          import ipaddress
+          import urllib.request
+          import urllib.parse
+          import xml.sax.saxutils as saxutils
+          from pathlib import Path
+          from PIL import Image, ImageDraw, ImageOps
+
+          Image.MAX_IMAGE_PIXELS = 40_000_000
+
+          res_dir = Path("app/src/main/res")
+          icon_url = os.environ.get("ICON_URL", "").strip()
+          app_name = os.environ.get("APP_NAME", "").replace("\n", " ").replace("\r", " ").strip()
+          icon_bg = os.environ.get("ICON_BG", "#FFFFFF").strip() or "#FFFFFF"
+          icon_scale = os.environ.get("ICON_SCALE", "safe").strip().lower()
+          app_id_suffix = os.environ.get("APP_ID_SUFFIX", "").strip().lower()
+
+          def ensure_safe_public_url(url: str):
+              parsed = urllib.parse.urlparse(url)
+              if parsed.scheme.lower() not in ("http", "https") or not parsed.hostname:
+                  raise SystemExit("ERROR: icon_url 必须是有效的 http:// 或 https:// 直链")
+              try:
+                  infos = socket.getaddrinfo(parsed.hostname, None)
+                  for info in infos:
+                      ip_str = info[4][0]
+                      ip_obj = ipaddress.ip_address(ip_str)
+                      if ip_obj.is_private or ip_obj.is_loopback or ip_obj.is_link_local or ip_obj.is_multicast or ip_obj.is_reserved:
+                          raise SystemExit("ERROR: 不允许访问内网或本地地址")
+              except socket.gaierror:
+                  raise SystemExit(f"ERROR: 无法解析图片域名: {parsed.hostname}")
+
+          def download_image(url: str) -> Image.Image:
+              ensure_safe_public_url(url)
+              req = urllib.request.Request(
+                  url,
+                  headers={
+                      "User-Agent": "Mozilla/5.0 (compatible; SillyTavernViewerIconBuilder/1.0)",
+                      "Accept": "image/*,*/*;q=0.8",
+                  },
+              )
+              max_bytes = 10 * 1024 * 1024
+              with urllib.request.urlopen(req, timeout=20) as resp:
+                  final_url = resp.geturl()
+                  if final_url and final_url != url:
+                      ensure_safe_public_url(final_url)
+                  data = resp.read(max_bytes + 1)
+                  if len(data) > max_bytes:
+                      raise SystemExit("ERROR: 图片超过 10MB 限制")
+              try:
+                  img = Image.open(io.BytesIO(data))
+                  img = ImageOps.exif_transpose(img).convert("RGBA")
+                  return img
+              except Exception as e:
+                  raise SystemExit(f"ERROR: 下载的文件不是有效图片（请确认是图片直链而非网页链接）: {e}")
+
+          def pick_edge_color(img: Image.Image) -> tuple[int, int, int]:
+              small = img.resize((64, 64), Image.Resampling.BILINEAR)
+              pixels = []
+              for x in range(64):
+                  for y in (0, 63):
+                      r, g, b, a = small.getpixel((x, y))
+                      if a > 200:
+                          pixels.append((r, g, b))
+              for y in range(64):
+                  for x in (0, 63):
+                      r, g, b, a = small.getpixel((x, y))
+                      if a > 200:
+                          pixels.append((r, g, b))
+              if not pixels:
+                  return (255, 255, 255)
+              avg_r = sum(p[0] for p in pixels) // len(pixels)
+              avg_g = sum(p[1] for p in pixels) // len(pixels)
+              avg_b = sum(p[2] for p in pixels) // len(pixels)
+              return (avg_r, avg_g, avg_b)
+
+          if icon_url:
+              print(f"Downloading custom icon from {icon_url} ...")
+              src = download_image(icon_url)
+              if icon_bg.lower() == "auto":
+                  bg_rgb = pick_edge_color(src)
+                  bg_hex = f"#{bg_rgb[0]:02X}{bg_rgb[1]:02X}{bg_rgb[2]:02X}"
+              elif re.fullmatch(r"#[0-9A-Fa-f]{6}", icon_bg):
+                  bg_hex = icon_bg.upper()
+                  bg_rgb = (int(bg_hex[1:3], 16), int(bg_hex[3:5], 16), int(bg_hex[5:7], 16))
+              else:
+                  raise SystemExit("ERROR: icon_bg 格式无效，请填写 #RRGGBB 或 auto")
+
+              print(f"Using background color: {bg_hex}, scale mode: {icon_scale}")
+              # 居中裁方
+              square = ImageOps.fit(src, (512, 512), method=Image.Resampling.LANCZOS, centering=(0.5, 0.5))
+
+              # 1. Adaptive foreground (432x432)
+              fg_size = 432
+              fg_canvas = Image.new("RGBA", (fg_size, fg_size), (0, 0, 0, 0))
+              if icon_scale == "full":
+                  inner_dim = 432
+              else:
+                  # 72% 安全区，防止圆形/圆角裁切边缘
+                  inner_dim = 310
+              fg_inner = square.resize((inner_dim, inner_dim), Image.Resampling.LANCZOS)
+              offset = (fg_size - inner_dim) // 2
+              fg_canvas.paste(fg_inner, (offset, offset), fg_inner)
+              fg_out = res_dir / "drawable-xxxhdpi" / "ic_launcher_foreground.png"
+              fg_out.parent.mkdir(parents=True, exist_ok=True)
+              fg_canvas.save(fg_out, "PNG")
+
+              # 2. Adaptive background XML
+              bg_xml = f'''<?xml version="1.0" encoding="utf-8"?>
+          <vector xmlns:android="http://schemas.android.com/apk/res/android"
+              android:width="108dp"
+              android:height="108dp"
+              android:viewportWidth="108"
+              android:viewportHeight="108">
+              <path
+                  android:fillColor="{bg_hex}"
+                  android:pathData="M0,0 L108,0 L108,108 L0,108 Z" />
+          </vector>
+          '''
+              (res_dir / "drawable" / "ic_launcher_background.xml").write_text(bg_xml, encoding="utf-8")
+
+              # 3. Legacy density mipmaps (48..192)
+              legacy_base = Image.new("RGBA", (512, 512), (*bg_rgb, 255))
+              legacy_base.paste(square, (0, 0), square)
+
+              densities = {
+                  "mipmap-mdpi": 48,
+                  "mipmap-hdpi": 72,
+                  "mipmap-xhdpi": 96,
+                  "mipmap-xxhdpi": 144,
+                  "mipmap-xxxhdpi": 192,
+              }
+              for folder, sz in densities.items():
+                  out_dir = res_dir / folder
+                  out_dir.mkdir(parents=True, exist_ok=True)
+                  sq_img = legacy_base.resize((sz, sz), Image.Resampling.LANCZOS)
+                  sq_img.save(out_dir / "ic_launcher.png", "PNG")
+
+                  # 超采样圆形遮罩确保边缘平滑
+                  hi_sz = sz * 4
+                  mask = Image.new("L", (hi_sz, hi_sz), 0)
+                  ImageDraw.Draw(mask).ellipse((0, 0, hi_sz - 1, hi_sz - 1), fill=255)
+                  mask = mask.resize((sz, sz), Image.Resampling.LANCZOS)
+                  rd_img = Image.new("RGBA", (sz, sz), (0, 0, 0, 0))
+                  rd_img.paste(sq_img, (0, 0), mask)
+                  rd_img.save(out_dir / "ic_launcher_round.png", "PNG")
+
+              print("Custom launcher icons generated successfully.")
+          else:
+              print("icon_url is empty, keeping default icon.")
+
+          if app_name:
+              safe_name = app_name[:30]
+              escaped = saxutils.escape(safe_name)
+              escaped = escaped.replace("\\", "\\\\").replace("'", "\\'").replace('"', '\\"')
+              strings_path = res_dir / "values" / "strings.xml"
+              content = strings_path.read_text(encoding="utf-8")
+              new_content, count = re.subn(
+                  r'<string name="app_name">.*?</string>',
+                  f'<string name="app_name">{escaped}</string>',
+                  content,
+                  count=1,
+                  flags=re.DOTALL,
+              )
+              if count != 1:
+                  raise SystemExit("ERROR: 未找到 strings.xml 中的 app_name 节点")
+              strings_path.write_text(new_content, encoding="utf-8")
+              print(f"Updated app_name to: {safe_name}")
+
+          if app_id_suffix:
+              if not re.fullmatch(r"[a-z][a-z0-9_]{0,20}", app_id_suffix):
+                  raise SystemExit("ERROR: app_id_suffix 仅支持小写字母开头，含小写字母/数字/下划线，长度<=21")
+              gradle_path = Path("app/build.gradle.kts")
+              g_content = gradle_path.read_text(encoding="utf-8")
+              new_g, count = re.subn(
+                  r'applicationId\s*=\s*"com\.sillytavern\.viewer"',
+                  f'applicationId = "com.sillytavern.viewer.{app_id_suffix}"',
+                  g_content,
+                  count=1,
+              )
+              if count != 1:
+                  raise SystemExit("ERROR: 未找到 build.gradle.kts 中的 applicationId")
+              gradle_path.write_text(new_g, encoding="utf-8")
+              print(f"Updated applicationId to: com.sillytavern.viewer.{app_id_suffix}")
+          PY
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: 'temurin'
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+
+      - name: Build Debug APK
+        run: gradle assembleDebug --stacktrace
+
+      - name: Rename APK for clarity
+        run: |
+          cp app/build/outputs/apk/debug/app-debug.apk app/build/outputs/apk/debug/SillyTavernViewer-custom.apk
+
+      - name: Upload Custom APK Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SillyTavernViewer-custom-apk
+          path: app/build/outputs/apk/debug/SillyTavernViewer-custom.apk
+          if-no-files-found: error
+          retention-days: 30
