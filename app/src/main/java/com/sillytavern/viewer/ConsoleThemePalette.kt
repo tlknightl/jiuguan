@@ -583,7 +583,7 @@ data class ConsoleThemePalette(
                     btnSecondaryText = 0xFF1E3348.toInt(),
                     danger = 0xFFB84444.toInt(),
                     pixelShadow = 0xFF9EB5CC.toInt(),
-                    pixelHighlight = 0xB8FFFFFF
+                    pixelHighlight = 0xB8FFFFFF.toInt()
                 )
             }
         }
