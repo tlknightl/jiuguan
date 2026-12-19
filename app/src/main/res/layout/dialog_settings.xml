@@ -39,7 +39,7 @@
             android:paddingTop="2dp"
             android:paddingEnd="7dp"
             android:paddingBottom="2dp"
-            android:text="v1.5.0"
+            android:text="v1.5.1"
             android:textSize="10.5sp" />
 
         <View
@@ -906,7 +906,7 @@
                         android:layout_height="wrap_content"
                         android:layout_marginEnd="6dp"
                         android:maxLines="1"
-                        android:text="v1.5.0"
+                        android:text="v1.5.1"
                         android:textSize="11.5sp" />
 
                     <ImageView

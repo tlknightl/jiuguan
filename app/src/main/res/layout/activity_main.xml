@@ -69,6 +69,57 @@
         android:textSize="10sp"
         android:visibility="gone" />
 
+    <!-- 密码/API Key 辅助粘贴胶囊（仅在聚焦密码框时自动显示在软键盘上方，绕过厂商安全键盘禁止粘贴限制） -->
+    <LinearLayout
+        android:id="@+id/pasteAssistBar"
+        android:layout_width="wrap_content"
+        android:layout_height="34dp"
+        android:layout_gravity="bottom|end"
+        android:layout_marginEnd="12dp"
+        android:layout_marginBottom="10dp"
+        android:focusable="false"
+        android:focusableInTouchMode="false"
+        android:gravity="center_vertical"
+        android:orientation="horizontal"
+        android:paddingStart="4dp"
+        android:paddingEnd="4dp"
+        android:visibility="gone">
+
+        <TextView
+            android:id="@+id/btnPasteToFocused"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:clickable="true"
+            android:focusable="false"
+            android:focusableInTouchMode="false"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="粘贴"
+            android:textColor="#FFFFFFFF"
+            android:textSize="12.5sp"
+            android:textStyle="bold" />
+
+        <View
+            android:layout_width="1dp"
+            android:layout_height="14dp"
+            android:background="#44FFFFFF" />
+
+        <TextView
+            android:id="@+id/btnToggleNormalIme"
+            android:layout_width="wrap_content"
+            android:layout_height="match_parent"
+            android:clickable="true"
+            android:focusable="false"
+            android:focusableInTouchMode="false"
+            android:gravity="center"
+            android:paddingStart="10dp"
+            android:paddingEnd="10dp"
+            android:text="普通键盘"
+            android:textColor="#E0FFFFFF"
+            android:textSize="12sp" />
+    </LinearLayout>
+
     <!-- 站外网页浮层：按需懒加载第二层 WebView，避免空闲时常驻双 WebView 占内存 -->
     <FrameLayout
         android:id="@+id/overlayContainer"

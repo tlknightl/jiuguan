@@ -10,6 +10,7 @@ import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
 import android.content.BroadcastReceiver
+import android.content.ClipboardManager
 import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
@@ -267,6 +268,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private lateinit var btnCloseOverlay: TextView
     private var overlayShouldClearHistoryOnBlank = false
 
+    // 密码/API Key 聚焦辅助栏（绕过厂商安全键盘禁止粘贴限制）
+    private lateinit var pasteAssistBar: LinearLayout
+    private lateinit var btnPasteToFocused: TextView
+    private lateinit var btnToggleNormalIme: TextView
+    private val hidePasteBarRunnable = Runnable {
+        if (!isFinishing && !isDestroyed) {
+            pasteAssistBar.visibility = View.GONE
+        }
+    }
+
     // 画中画（PiP）小窗后台保活覆盖层与状态恢复记录
     private lateinit var pipStatusOverlay: FrameLayout
     private lateinit var dotPipState: View
@@ -315,8 +326,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var bgWatchdogRunnable: Runnable? = null
     private var bgWatchdogStartMs = 0L
 
-    // 高频热路径内存缓存开关（避免每次触摸帧读 SharedPreferences）
+    // 高频热路径内存缓存开关（避免每次触摸/传感器帧读 SharedPreferences）
     private var isTripleTapEnabledCached = false
+    private var isShakeEnabledCached = true
     private var isPerfModeEnabledCached = false
     private var isPipKeepAliveEnabledCached = false
 
@@ -549,6 +561,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         isTripleTapEnabledCached = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
+        isShakeEnabledCached = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
         isPerfModeEnabledCached = prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
         isPipKeepAliveEnabledCached = canUsePip() && prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
@@ -561,6 +574,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         overlayContainer = findViewById(R.id.overlayContainer)
         overlayWebContainer = findViewById(R.id.overlayWebContainer)
         btnCloseOverlay = findViewById(R.id.btnCloseOverlay)
+        pasteAssistBar = findViewById(R.id.pasteAssistBar)
+        btnPasteToFocused = findViewById(R.id.btnPasteToFocused)
+        btnToggleNormalIme = findViewById(R.id.btnToggleNormalIme)
+        setupPasteAssistBar()
         pipStatusOverlay = findViewById(R.id.pipStatusOverlay)
         dotPipState = findViewById(R.id.dotPipState)
         tvPipTitle = findViewById(R.id.tvPipTitle)
@@ -954,13 +971,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, true).apply()
         }
         isTripleTapEnabledCached = hasTripleTap
+        isShakeEnabledCached = hasShake
     }
 
     private fun updateShakeSensorRegistration() {
-        val enableShake = isActivityResumed && prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
+        val enableShake = isActivityResumed && isShakeEnabledCached
         if (enableShake) {
             accelerometer?.let {
-                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
+                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
             }
         } else {
             sensorManager?.unregisterListener(this)
@@ -1912,6 +1930,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         webView.addJavascriptInterface(AccountManagerBridge(), "STAccountBridge")
         // 注入切后台 AI 回复完成提醒桥接
         webView.addJavascriptInterface(ReplyNotifyBridge(), "STReplyNotifyBridge")
+        // 注入密码/API Key 辅助粘贴桥接（绕过厂商安全键盘禁止粘贴）
+        webView.addJavascriptInterface(PasteAssistBridge(), "STPasteBridge")
 
         webView.webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(
@@ -1957,6 +1977,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     injectDownloadHelperScript()
                     if (isSameHostAsTavern(parsedUri!!)) {
                         injectPasswordHelperScript()
+                        injectPasteAssistScript()
                         injectReplyNotifyScript()
                         injectPerformanceModeScript(isPerfModeEnabledCached)
                         if (isPerfModeEnabledCached) {
@@ -5218,6 +5239,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         swShake.setOnCheckedChangeListener { _, isChecked ->
             if (reverting || rejectIfNoneLeft(swShake, isChecked)) return@setOnCheckedChangeListener
+            isShakeEnabledCached = isChecked
             prefs.edit().putBoolean(KEY_TRIGGER_SHAKE, isChecked).apply()
             updateShakeSensorRegistration()
             onChanged()
@@ -5548,9 +5570,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.5.0" } ?: "1.5.0"
+            info.versionName?.trim()?.ifEmpty { "1.5.1" } ?: "1.5.1"
         } catch (_: Exception) {
-            "1.5.0"
+            "1.5.1"
         }
     }
 
@@ -6299,7 +6321,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         applyDisplayRefreshRate(enabled)
         if (!mainWebViewDestroyed) {
             try {
-                webView.settings.offscreenPreRaster = enabled
+                // 保持 offscreenPreRaster = false：流式输出与快速滑动时强行预光栅化屏外图块反而加剧 GPU 掉帧
+                webView.settings.offscreenPreRaster = false
                 webView.overScrollMode = if (enabled) {
                     View.OVER_SCROLL_NEVER
                 } else {
@@ -6309,11 +6332,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             } catch (_: Exception) {
             }
         }
-        // 性能模式下去掉小浮标的阴影模糊半径，减少每分钟刷新的软件光栅化开销
-        val shadowRadius = if (enabled) 0f else 2f
-        val shadowColor = if (enabled) Color.TRANSPARENT else 0xCC000000.toInt()
-        tvBatteryIndicator.setShadowLayer(shadowRadius, 0f, if (enabled) 0f else 1f, shadowColor)
-        tvTimeIndicator.setShadowLayer(shadowRadius, 0f, if (enabled) 0f else 1f, shadowColor)
+        // 避免在 WebView 之上叠加带软件模糊半径的浮标阴影（减少合成器开销）
+        tvBatteryIndicator.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+        tvTimeIndicator.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
 
         if (injectWeb && !mainWebViewDestroyed) {
             injectPerformanceModeScript(enabled)
@@ -6453,6 +6474,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             tvTimeIndicator.visibility = View.GONE
             progressBar.visibility = View.GONE
             overlayContainer.visibility = View.GONE
+            pasteAssistBar.visibility = View.GONE
             // 关键：保持底层 webView 仍为 View.VISIBLE，让 Chromium 认为页面处于可见窗口状态而不冻结 JS/SSE
             pipStatusOverlay.visibility = View.VISIBLE
             updatePipStatusText()
@@ -7151,27 +7173,238 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         dlg.show()
     }
 
+    private fun setupPasteAssistBar() {
+        pasteAssistBar.background = GradientDrawable().apply {
+            shape = GradientDrawable.RECTANGLE
+            cornerRadius = dpF(17)
+            setColor(0xE81C2027.toInt())
+            setStroke(dp(1), 0x4DFFFFFF)
+        }
+        btnPasteToFocused.setOnClickListener {
+            mainHandler.removeCallbacks(hidePasteBarRunnable)
+            val cm = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+            val clipText = try {
+                val clip = cm?.primaryClip
+                if (clip != null && clip.itemCount > 0) {
+                    clip.getItemAt(0)?.coerceToText(this)?.toString().orEmpty()
+                } else {
+                    ""
+                }
+            } catch (_: Exception) {
+                ""
+            }
+            if (clipText.isEmpty()) {
+                Toast.makeText(this, "剪贴板为空", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            if (!mainWebViewDestroyed) {
+                val quoted = JSONObject.quote(clipText)
+                webView.evaluateJavascript(
+                    "window.__stPasteIntoFocusedPassword && window.__stPasteIntoFocusedPassword($quoted);"
+                ) { res ->
+                    if (res == "true") {
+                        Toast.makeText(this, "已粘贴", Toast.LENGTH_SHORT).show()
+                    } else {
+                        Toast.makeText(this, "未找到已聚焦的输入框", Toast.LENGTH_SHORT).show()
+                    }
+                }
+            }
+        }
+        btnToggleNormalIme.setOnClickListener {
+            mainHandler.removeCallbacks(hidePasteBarRunnable)
+            if (!mainWebViewDestroyed) {
+                webView.evaluateJavascript(
+                    "window.__stToggleFocusedPasswordKeyboard && window.__stToggleFocusedPasswordKeyboard();"
+                ) { res ->
+                    val mode = res?.trim('"').orEmpty()
+                    if (mode == "soft") {
+                        btnToggleNormalIme.text = "原键盘"
+                        Toast.makeText(this, "已切换为普通键盘（可正常粘贴）", Toast.LENGTH_SHORT).show()
+                    } else if (mode == "native") {
+                        btnToggleNormalIme.text = "普通键盘"
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * 供 WebView 聚焦 password 输入框时唤起原生粘贴与键盘切换辅助条
+     */
+    inner class PasteAssistBridge {
+        @JavascriptInterface
+        fun onPasswordFocus(isSoftMode: Boolean) {
+            runOnUiThread {
+                if (isFinishing || isDestroyed || isInPipModeNow()) return@runOnUiThread
+                mainHandler.removeCallbacks(hidePasteBarRunnable)
+                btnToggleNormalIme.text = if (isSoftMode) "原键盘" else "普通键盘"
+                pasteAssistBar.visibility = View.VISIBLE
+            }
+        }
+
+        @JavascriptInterface
+        fun onPasswordBlur() {
+            runOnUiThread {
+                mainHandler.removeCallbacks(hidePasteBarRunnable)
+                mainHandler.postDelayed(hidePasteBarRunnable, 220L)
+            }
+        }
+    }
+
+    private fun injectPasteAssistScript() {
+        val js = """
+            (function() {
+                if (window.__stPasteAssistHooked) return;
+                window.__stPasteAssistHooked = true;
+                window.__stLastPwdEl = null;
+                window.__stSwitchingPwdType = false;
+
+                function isPwdInput(el) {
+                    if (!el || el.tagName !== 'INPUT') return false;
+                    var t = (el.type || '').toLowerCase();
+                    return t === 'password' || el.getAttribute('data-st-soft-pwd') === '1';
+                }
+
+                function bindDocListeners(doc) {
+                    if (!doc || doc.__stPasteDocBound) return;
+                    doc.__stPasteDocBound = true;
+                    doc.addEventListener('focusin', function(e) {
+                        var el = e.target;
+                        if (el && el.tagName === 'IFRAME') {
+                            try { bindDocListeners(el.contentDocument); } catch (err) {}
+                            return;
+                        }
+                        if (isPwdInput(el)) {
+                            window.__stLastPwdEl = el;
+                            var isSoft = el.getAttribute('data-st-soft-pwd') === '1';
+                            try {
+                                if (window.STPasteBridge) window.STPasteBridge.onPasswordFocus(isSoft);
+                            } catch (err) {}
+                        }
+                    }, true);
+
+                    doc.addEventListener('focusout', function(e) {
+                        if (window.__stSwitchingPwdType) return;
+                        if (isPwdInput(e.target)) {
+                            try {
+                                if (window.STPasteBridge) window.STPasteBridge.onPasswordBlur();
+                            } catch (err) {}
+                        }
+                    }, true);
+
+                    try {
+                        var frames = doc.getElementsByTagName('iframe');
+                        for (var i = 0; i < frames.length; i++) {
+                            (function(f) {
+                                try { bindDocListeners(f.contentDocument); } catch (err) {}
+                                f.addEventListener('load', function() {
+                                    try { bindDocListeners(f.contentDocument); } catch (err) {}
+                                });
+                            })(frames[i]);
+                        }
+                    } catch (err) {}
+                }
+
+                window.__stPasteIntoFocusedPassword = function(val) {
+                    var el = window.__stLastPwdEl;
+                    if (!el || !el.isConnected) {
+                        if (isPwdInput(document.activeElement)) {
+                            el = document.activeElement;
+                            window.__stLastPwdEl = el;
+                        } else {
+                            return false;
+                        }
+                    }
+                    try {
+                        var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                        var setter = Object.getOwnPropertyDescriptor(win.HTMLInputElement.prototype, 'value');
+                        if (setter && setter.set) {
+                            setter.set.call(el, String(val));
+                        } else {
+                            el.value = String(val);
+                        }
+                        el.dispatchEvent(new win.Event('input', { bubbles: true }));
+                        el.dispatchEvent(new win.Event('change', { bubbles: true }));
+                        el.focus();
+                        return true;
+                    } catch (e) {
+                        return false;
+                    }
+                };
+
+                window.__stToggleFocusedPasswordKeyboard = function() {
+                    var el = window.__stLastPwdEl;
+                    if (!el || !el.isConnected) return '';
+                    var win = (el.ownerDocument && el.ownerDocument.defaultView) || window;
+                    window.__stSwitchingPwdType = true;
+                    var mode = '';
+                    try {
+                        if ((el.type || '').toLowerCase() === 'password') {
+                            el.setAttribute('data-st-soft-pwd', '1');
+                            el.setAttribute('autocomplete', 'off');
+                            el.setAttribute('autocorrect', 'off');
+                            el.setAttribute('autocapitalize', 'off');
+                            el.spellcheck = false;
+                            el.style.webkitTextSecurity = 'disc';
+                            el.type = 'text';
+                            mode = 'soft';
+                        } else if (el.getAttribute('data-st-soft-pwd') === '1') {
+                            el.removeAttribute('data-st-soft-pwd');
+                            el.style.webkitTextSecurity = '';
+                            el.type = 'password';
+                            mode = 'native';
+                        }
+                        el.blur();
+                        win.setTimeout(function() {
+                            try { el.focus(); } catch (e) {}
+                            window.__stSwitchingPwdType = false;
+                        }, 60);
+                    } catch (e) {
+                        window.__stSwitchingPwdType = false;
+                    }
+                    return mode;
+                };
+
+                bindDocListeners(document);
+
+                // 兼容动态插入的同源 iframe（如点击扩展图标后才挂载的弹窗）：首次点入时自动补绑
+                window.addEventListener('blur', function() {
+                    var ae = document.activeElement;
+                    if (ae && ae.tagName === 'IFRAME') {
+                        try {
+                            var idoc = ae.contentDocument;
+                            if (idoc && !idoc.__stPasteDocBound) {
+                                bindDocListeners(idoc);
+                                var iae = idoc.activeElement;
+                                if (isPwdInput(iae)) {
+                                    window.__stLastPwdEl = iae;
+                                    if (window.STPasteBridge) {
+                                        window.STPasteBridge.onPasswordFocus(iae.getAttribute('data-st-soft-pwd') === '1');
+                                    }
+                                }
+                            }
+                        } catch (err) {}
+                    }
+                });
+            })();
+        """.trimIndent()
+        webView.evaluateJavascript(js, null)
+    }
+
     private fun injectPerformanceModeScript(enabled: Boolean) {
+        // 移除通配符 *、伪过渡与 content-visibility: auto（在 Android WebView 上会触发大规模样式重算与滚动抖动），
+        // 仅精准剥离高耗 GPU 的 backdrop-filter 模糊、消息阴影与离屏历史消息动画。
         val css = """
-            *, *::before, *::after {
+            #top-bar, #send_form, #form_sheld, .drawer-content, .popup, .mes, .mes_block, #left-nav-panel, #right-nav-panel {
                 backdrop-filter: none !important;
                 -webkit-backdrop-filter: none !important;
-                transition-duration: 0.05s !important;
-                scroll-behavior: auto !important;
             }
             #chat {
                 overscroll-behavior-y: contain !important;
-                -webkit-overflow-scrolling: touch !important;
             }
             #chat > .mes {
-                contain: layout style !important;
                 box-shadow: none !important;
                 text-shadow: none !important;
-            }
-            #chat > .mes:not(:nth-last-child(-n+6)) {
-                content-visibility: auto !important;
-                contain-intrinsic-size: 1px 180px !important;
-                contain-intrinsic-size: auto 180px !important;
             }
             #chat > .mes:not(:nth-last-child(-n+6)) * {
                 animation: none !important;
@@ -7498,6 +7731,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             }, 16);
                             return sid;
                         }
+                        // 前台空闲时直接零开销透传原生 rAF，避免每帧分配闭包与写删哈希表导致卡顿
+                        if (!window.__stTrackRaf) {
+                            return origRaf(callback);
+                        }
                         var nativeId = origRaf(function(ts) {
                             delete pendingNativeRaf[nativeId];
                             callback(ts);
@@ -7550,6 +7787,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 function notifyNativeGenerating(flag) {
+                    window.__stTrackRaf = !!flag;
                     if (lastGeneratingSent === flag) return;
                     lastGeneratingSent = flag;
                     try {
@@ -7559,13 +7797,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     } catch (e) {}
                 }
 
-                // 零回流可见性判断：严禁在热路径调用 getBoundingClientRect()（后台会返回 0 且导致强制同步排版卡顿）
+                // 零回流可见性判断：严禁在热路径调用 getBoundingClientRect()；前台不调用 getComputedStyle() 避免强制重算
                 function isStopButtonActive(stopBtn) {
                     if (!stopBtn) return false;
                     if (stopBtn.classList && stopBtn.classList.contains('displayNone')) return false;
                     var inlineDisplay = stopBtn.style ? stopBtn.style.display : '';
                     if (inlineDisplay === 'none') return false;
                     if (inlineDisplay && inlineDisplay !== 'none') return true;
+                    if (!inBackground()) return false;
                     try {
                         var cs = window.getComputedStyle(stopBtn);
                         return !!(cs && cs.display !== 'none' && cs.visibility !== 'hidden');
@@ -7590,16 +7829,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 function getLastAiMessageInfo() {
                     var chat = document.getElementById('chat');
                     if (!chat) return null;
-                    var aiMsgs = chat.querySelectorAll('.mes[is_user="false"]');
-                    if (!aiMsgs || aiMsgs.length === 0) return null;
-                    var last = aiMsgs[aiMsgs.length - 1];
+                    // O(1) 反向遍历末尾兄弟节点，替代 querySelectorAll 全楼扫描
+                    var last = chat.lastElementChild;
+                    var steps = 0;
+                    while (last && steps < 25) {
+                        if (last.getAttribute && last.getAttribute('is_user') === 'false' && last.classList && last.classList.contains('mes')) {
+                            break;
+                        }
+                        last = last.previousElementSibling;
+                        steps++;
+                    }
+                    if (!last || !last.getAttribute || last.getAttribute('is_user') !== 'false') return null;
                     var mesIdAttr = last.getAttribute('mesid');
-                    var mesId = mesIdAttr !== null ? parseInt(mesIdAttr, 10) : aiMsgs.length - 1;
+                    var mesId = mesIdAttr !== null ? parseInt(mesIdAttr, 10) : -1;
                     var swipeId = last.getAttribute('swipeid') || '0';
                     var nameEl = last.querySelector('.name_text, .ch_name');
                     var chName = nameEl ? (nameEl.textContent || '').trim() : '';
                     var textEl = last.querySelector('.mes_text');
-                    var textLen = textEl ? (textEl.textContent || '').trim().length : 0;
+                    var textLen = textEl ? (textEl.textContent || '').length : 0;
                     return {
                         mesId: isNaN(mesId) ? -1 : mesId,
                         swipeId: swipeId,
@@ -7667,10 +7914,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         return;
                     }
 
-                    // 前台空闲时同步更新消息基线（支持切换聊天/重开窗口后不误报）
-                    if (!inBackground()) {
-                        syncBaselineFromDom();
-                    }
+                    // 前台空闲时直接跳过全楼 DOM 基线计算，交由 MESSAGE_RECEIVED / CHAT_CHANGED / 切后台瞬间同步
                 }
 
                 function scheduleCheck() {
@@ -7866,7 +8110,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         targetObs.observe(sendForm, { attributes: true, attributeFilter: ['class'] });
                     }
                     if (chat) {
-                        targetObs.observe(chat, { childList: true });
+                        var chatObs = new MutationObserver(function() {
+                            if (inBackground() || wasGenerating || eventGenActive) {
+                                scheduleCheck();
+                            }
+                        });
+                        chatObs.observe(chat, { childList: true });
                     }
                     return true;
                 }
@@ -7889,7 +8138,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 摇一摇手机触发设置弹窗（仅在开启“摇一摇手机呼出设置”开关时生效）
      */
     override fun onSensorChanged(event: SensorEvent?) {
-        if (!prefs.getBoolean(KEY_TRIGGER_SHAKE, true)) return
+        if (!isShakeEnabledCached) return
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
         val x = event.values[0]
         val y = event.values[1]
@@ -7978,6 +8227,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (isInPipModeNow()) {
             updatePipStatusText()
         }
+        mainHandler.removeCallbacks(hidePasteBarRunnable)
+        pasteAssistBar.visibility = View.GONE
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
