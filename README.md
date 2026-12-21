@@ -35,7 +35,7 @@
    - **`app_name`**：自定义桌面名称（留空保留默认）；
    - **`icon_bg`**：图标底色（`#RRGGBB` 或 `auto` 自动取图片边缘色）；
    - **`icon_scale`**：`safe`（留安全区防圆角裁边，推荐）或 `full`（铺满裁方）；
-   - **`app_id_suffix`**：可选包名后缀（仅小写字母/数字/下划线，填了可与原版共存；留空则直接覆盖原版）。
+   - **`app_id_suffix`**：可选包名后缀（仅小写字母/数字/下划线
 4. 等待约 1~2 分钟完成后，在运行详情页底部的 **Artifacts** 下载 **`SillyTavernViewer-custom-apk`** 即可安装。
 
 ---
@@ -86,12 +86,7 @@ gradle assembleDebug
 # 产物：app/build/outputs/apk/debug/app-debug.apk
 ```
 
-发布新版本时只需打标签，[`release-apk.yml`](.github/workflows/release-apk.yml) 会自动编译并把 APK 挂到 Release 上：
 
-```bash
-git tag v1.0.0
-git push origin v1.0.0
-```
 
 ---
 
