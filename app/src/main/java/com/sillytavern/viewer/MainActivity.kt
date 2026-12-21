@@ -52,6 +52,7 @@ import android.util.Base64
 import android.util.Rational
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.LayoutInflater
 import android.view.MotionEvent
 import android.view.View
@@ -120,6 +121,7 @@ import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlin.math.abs
 import kotlin.math.hypot
 import kotlin.math.sqrt
 
@@ -164,12 +166,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val REPLY_NOTIFICATION_ID = 1002
         private val REPLY_VIBRATE_PATTERN = longArrayOf(0L, 180L, 100L, 180L)
 
-        // 设置面板呼出方式（三者可多选，但至少保留一项）+ 小齿轮可拖动位置记忆
+        // 设置面板呼出方式（四者可多选，但至少保留一项）+ 小齿轮可拖动位置记忆
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
         private const val KEY_GEAR_POS_X_RATIO = "gear_pos_x_ratio"
         private const val KEY_GEAR_POS_Y_RATIO = "gear_pos_y_ratio"
         private const val KEY_TRIGGER_SHAKE = "trigger_shake"
+        private const val KEY_SHAKE_SENSITIVITY = "shake_sensitivity"
         private const val KEY_TRIGGER_TRIPLE_TAP = "trigger_triple_tap"
+        private const val KEY_TRIGGER_VOLUME_COMBO = "trigger_volume_combo"
 
         // 极简可拖动电量百分比浮标持久化键与字号范围
         private const val KEY_SHOW_BATTERY = "show_battery_indicator"
@@ -211,9 +215,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val DEFAULT_URL_TEMPLATE = "http://192.168.1.100:8000"
         private const val EXIT_CONFIRM_INTERVAL_MS = 2000L
 
-        // 摇一摇阈值与防抖间隔
-        private const val SHAKE_THRESHOLD_G = 2.65f
+        // 摇一摇灵敏度档位（默认中）与音量上下键同按判定窗口
+        private const val SHAKE_SENS_LOW = 0
+        private const val SHAKE_SENS_MEDIUM = 1
+        private const val SHAKE_SENS_HIGH = 2
+        private const val SHAKE_THRESHOLD_LOW_G = 2.55f
+        private const val SHAKE_THRESHOLD_MEDIUM_G = 2.05f
+        private const val SHAKE_THRESHOLD_HIGH_G = 1.75f
         private const val SHAKE_DEBOUNCE_MS = 1200L
+        private const val VOLUME_COMBO_WINDOW_MS = 350L
     }
 
     private lateinit var prefs: SharedPreferences
@@ -329,8 +339,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     // 高频热路径内存缓存开关（避免每次触摸/传感器帧读 SharedPreferences）
     private var isTripleTapEnabledCached = false
     private var isShakeEnabledCached = true
+    private var isVolumeComboEnabledCached = false
+    private var shakeThresholdSqCached = SHAKE_THRESHOLD_MEDIUM_G * SHAKE_THRESHOLD_MEDIUM_G
     private var isPerfModeEnabledCached = false
     private var isPipKeepAliveEnabledCached = false
+
+    // 同时按音量上下键呼出/关闭菜单状态
+    private var isVolUpDown = false
+    private var isVolDownDown = false
+    private var volUpDownTime = 0L
+    private var volDownDownTime = 0L
+    private var volComboTriggered = false
 
     // 记录上次系统夜间模式掩码，供 configChanges 拦截 uiMode 时同步刷新主题资源
     private var lastUiNightModeMask: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
@@ -562,6 +581,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         isTripleTapEnabledCached = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
         isShakeEnabledCached = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
+        isVolumeComboEnabledCached = prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)
+        val initShakeG = resolveShakeThresholdG(getShakeSensitivityLevel())
+        shakeThresholdSqCached = initShakeG * initShakeG
         isPerfModeEnabledCached = prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
         isPipKeepAliveEnabledCached = canUsePip() && prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
@@ -867,7 +889,79 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         super.onWindowFocusChanged(hasFocus)
         if (hasFocus && !isInPipModeNow()) {
             hideSystemBars()
+        } else if (!hasFocus && settingsDialog?.isShowing != true && activeSubConsoleDialog?.isShowing != true) {
+            resetVolumeComboState()
         }
+    }
+
+    private fun resetVolumeComboState() {
+        isVolUpDown = false
+        isVolDownDown = false
+        volComboTriggered = false
+    }
+
+    private fun toggleSettingsDialogByVolumeCombo() {
+        if (isFinishing || isDestroyed) return
+        val dlg = settingsDialog
+        if (dlg?.isShowing == true) {
+            activeSubConsoleDialog?.dismiss()
+            dlg.dismiss()
+        } else {
+            showSettingsDialog(isFirstLaunch = false)
+        }
+    }
+
+    private fun handleVolumeComboKeyEvent(event: KeyEvent): Boolean {
+        if (!isVolumeComboEnabledCached || isInPipModeNow()) return false
+        val keyCode = event.keyCode
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return false
+        }
+        val isUp = keyCode == KeyEvent.KEYCODE_VOLUME_UP
+        return when (event.action) {
+            KeyEvent.ACTION_DOWN -> {
+                if (event.repeatCount > 0) {
+                    return volComboTriggered
+                }
+                val now = SystemClock.elapsedRealtime()
+                if (isUp) {
+                    isVolUpDown = true
+                    volUpDownTime = now
+                } else {
+                    isVolDownDown = true
+                    volDownDownTime = now
+                }
+                if (volComboTriggered) {
+                    return true
+                }
+                if (isVolUpDown && isVolDownDown && abs(volUpDownTime - volDownDownTime) <= VOLUME_COMBO_WINDOW_MS) {
+                    volComboTriggered = true
+                    toggleSettingsDialogByVolumeCombo()
+                    return true
+                }
+                false
+            }
+            KeyEvent.ACTION_UP -> {
+                if (isUp) {
+                    isVolUpDown = false
+                } else {
+                    isVolDownDown = false
+                }
+                val swallow = volComboTriggered
+                if (!isVolUpDown && !isVolDownDown) {
+                    volComboTriggered = false
+                }
+                swallow
+            }
+            else -> false
+        }
+    }
+
+    override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+        if (handleVolumeComboKeyEvent(event)) {
+            return true
+        }
+        return super.dispatchKeyEvent(event)
     }
 
     /**
@@ -963,22 +1057,43 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun getShakeSensitivityLevel(): Int {
+        return prefs.getInt(KEY_SHAKE_SENSITIVITY, SHAKE_SENS_MEDIUM)
+            .coerceIn(SHAKE_SENS_LOW, SHAKE_SENS_HIGH)
+    }
+
+    private fun resolveShakeThresholdG(level: Int): Float = when (level) {
+        SHAKE_SENS_HIGH -> SHAKE_THRESHOLD_HIGH_G
+        SHAKE_SENS_LOW -> SHAKE_THRESHOLD_LOW_G
+        else -> SHAKE_THRESHOLD_MEDIUM_G
+    }
+
+    private fun resolveShakeSensitivityLabel(level: Int): String = when (level) {
+        SHAKE_SENS_HIGH -> "高"
+        SHAKE_SENS_LOW -> "低"
+        else -> "中"
+    }
+
     private fun ensureAtLeastOneTriggerEnabled() {
         val hasGear = prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)
         val hasShake = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
         val hasTripleTap = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
-        if (!hasGear && !hasShake && !hasTripleTap) {
+        val hasVolumeCombo = prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)
+        if (!hasGear && !hasShake && !hasTripleTap && !hasVolumeCombo) {
             prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, true).apply()
         }
         isTripleTapEnabledCached = hasTripleTap
         isShakeEnabledCached = hasShake
+        isVolumeComboEnabledCached = hasVolumeCombo
+        val shakeG = resolveShakeThresholdG(getShakeSensitivityLevel())
+        shakeThresholdSqCached = shakeG * shakeG
     }
 
     private fun updateShakeSensorRegistration() {
         val enableShake = isActivityResumed && isShakeEnabledCached
         if (enableShake) {
             accelerometer?.let {
-                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_NORMAL)
+                sensorManager?.registerListener(this, it, SensorManager.SENSOR_DELAY_UI)
             }
         } else {
             sensorManager?.unregisterListener(this)
@@ -4614,8 +4729,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ensureAtLeastOneTriggerEnabled()
             val triggerParts = mutableListOf<String>()
             if (prefs.getBoolean(KEY_SHOW_FLOATING_BTN, true)) triggerParts.add("小齿轮")
-            if (prefs.getBoolean(KEY_TRIGGER_SHAKE, true)) triggerParts.add("摇一摇")
+            if (prefs.getBoolean(KEY_TRIGGER_SHAKE, true)) {
+                triggerParts.add("摇一摇(${resolveShakeSensitivityLabel(getShakeSensitivityLevel())})")
+            }
             if (prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)) triggerParts.add("三连击")
+            if (prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)) triggerParts.add("音量双键")
             tvRowTriggerSummary.text = triggerParts.joinToString(" · ")
 
             tvRowUpdateVersion.text = "v${getCurrentAppVersionName()}"
@@ -4888,6 +5006,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 scrollSettingsBody.post { scrollSettingsBody.scrollTo(0, initialScrollY) }
             }
         }
+        createdDialog.setOnKeyListener { _, _, keyEvent ->
+            keyEvent?.let { handleVolumeComboKeyEvent(it) } ?: false
+        }
         createdDialog.setOnDismissListener {
             if (settingsDialog === createdDialog) {
                 settingsDialog = null
@@ -4910,6 +5031,81 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val container = LinearLayout(themedCtx).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(dp(20), dp(12), dp(20), dp(6))
+        }
+
+        val tvOsNotifyStatus = TextView(themedCtx).apply {
+            textSize = 12f
+            setPadding(0, 0, 0, dp(4))
+        }
+        val btnOpenOsNotify = Button(themedCtx).apply {
+            text = "打开系统通知设置"
+            textSize = 12.5f
+            isAllCaps = false
+            visibility = View.GONE
+            setOnClickListener {
+                suppressNextAutoPipBriefly()
+                try {
+                    val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                        Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).apply {
+                            putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+                        }
+                    } else {
+                        Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", packageName, null)
+                        }
+                    }
+                    startActivity(intent)
+                } catch (_: Exception) {
+                    runCatching {
+                        startActivity(Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                            data = Uri.fromParts("package", packageName, null)
+                        })
+                    }
+                }
+            }
+        }
+        fun refreshOsNotifyStatus() {
+            val enabled = prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)
+            val mode = getReplyNotifyMode()
+            val vib = isReplyVibrateEnabled()
+            val nm = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager
+            val osEnabled = nm?.areNotificationsEnabled() ?: true
+            val hasRuntimePerm = Build.VERSION.SDK_INT < Build.VERSION_CODES.TIRAMISU ||
+                ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED
+            val channelBlocked = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && mode != NOTIFY_MODE_VIBRATE_ONLY) {
+                ensureReplyNotificationChannels()
+                val ch = nm?.getNotificationChannel(resolveChannelIdForMode(mode, vib))
+                ch != null && ch.importance == NotificationManager.IMPORTANCE_NONE
+            } else {
+                false
+            }
+            when {
+                !enabled -> {
+                    tvOsNotifyStatus.text = "后台回复提醒当前已关闭"
+                    tvOsNotifyStatus.setTextColor(Color.parseColor("#6B7280"))
+                    btnOpenOsNotify.visibility = View.GONE
+                }
+                mode == NOTIFY_MODE_VIBRATE_ONLY -> {
+                    tvOsNotifyStatus.text = "当前为仅震动提示（不依赖系统通知权限）"
+                    tvOsNotifyStatus.setTextColor(Color.parseColor("#16A34A"))
+                    btnOpenOsNotify.visibility = View.GONE
+                }
+                !osEnabled || !hasRuntimePerm -> {
+                    tvOsNotifyStatus.text = "⚠ 系统通知权限未开启，后台回复将无法弹出通知"
+                    tvOsNotifyStatus.setTextColor(Color.parseColor("#DC2626"))
+                    btnOpenOsNotify.visibility = View.VISIBLE
+                }
+                channelBlocked -> {
+                    tvOsNotifyStatus.text = "⚠ 当前提醒渠道已被系统关闭，请重新开启"
+                    tvOsNotifyStatus.setTextColor(Color.parseColor("#DC2626"))
+                    btnOpenOsNotify.visibility = View.VISIBLE
+                }
+                else -> {
+                    tvOsNotifyStatus.text = "✓ 系统通知权限正常"
+                    tvOsNotifyStatus.setTextColor(Color.parseColor("#16A34A"))
+                    btnOpenOsNotify.visibility = View.GONE
+                }
+            }
         }
 
         val switchEnable = SwitchCompat(themedCtx).apply {
@@ -4972,6 +5168,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             } else {
                 cancelBackgroundReplyNotification()
             }
+            refreshOsNotifyStatus()
             onChanged()
         }
 
@@ -4991,6 +5188,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (pos == NOTIFY_MODE_VIBRATE_ONLY) {
                 triggerReplyVibration(isPreview = true)
             }
+            refreshOsNotifyStatus()
             onChanged()
         }
 
@@ -5007,9 +5205,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (isChecked) {
                 triggerReplyVibration(isPreview = true)
             }
+            refreshOsNotifyStatus()
             onChanged()
         }
 
+        refreshOsNotifyStatus()
+        container.addView(tvOsNotifyStatus)
+        container.addView(btnOpenOsNotify)
         container.addView(switchEnable)
         container.addView(tvModeLabel)
         container.addView(radioGroup)
@@ -5208,9 +5410,51 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             textSize = 14f
             setPadding(0, dp(8), 0, 0)
         }
+        val tvShakeSens = TextView(themedCtx).apply {
+            text = "${getString(R.string.shake_sensitivity_label)}："
+            textSize = 12.5f
+        }
+        val rgShakeSens = RadioGroup(themedCtx).apply {
+            orientation = RadioGroup.HORIZONTAL
+        }
+        val sensOptions = listOf(
+            SHAKE_SENS_HIGH to "高",
+            SHAKE_SENS_MEDIUM to "中",
+            SHAKE_SENS_LOW to "低"
+        )
+        val sensButtons = sensOptions.map { (level, label) ->
+            RadioButton(themedCtx).apply {
+                id = View.generateViewId()
+                text = label
+                textSize = 13f
+                tag = level
+                setPadding(dp(2), dp(2), dp(12), dp(2))
+            }.also { rgShakeSens.addView(it) }
+        }
+        val curShakeSens = getShakeSensitivityLevel()
+        rgShakeSens.check(sensButtons.firstOrNull { (it.tag as? Int) == curShakeSens }?.id ?: sensButtons[1].id)
+        val rowShakeSens = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(12), dp(2), 0, dp(4))
+            addView(tvShakeSens)
+            addView(rgShakeSens)
+        }
+        fun syncShakeSensEnabled(enabled: Boolean) {
+            rowShakeSens.alpha = if (enabled) 1f else 0.45f
+            sensButtons.forEach { it.isEnabled = enabled }
+        }
+        syncShakeSensEnabled(swShake.isChecked)
+
         val swTriple = SwitchCompat(themedCtx).apply {
             text = getString(R.string.trigger_triple_tap)
             isChecked = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
+            textSize = 14f
+            setPadding(0, dp(8), 0, 0)
+        }
+        val swVolumeCombo = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.trigger_volume_combo)
+            isChecked = prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)
             textSize = 14f
             setPadding(0, dp(8), 0, 0)
         }
@@ -5220,7 +5464,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (checked) return false
             val anyOther = (sv !== swBtn && swBtn.isChecked) ||
                 (sv !== swShake && swShake.isChecked) ||
-                (sv !== swTriple && swTriple.isChecked)
+                (sv !== swTriple && swTriple.isChecked) ||
+                (sv !== swVolumeCombo && swVolumeCombo.isChecked)
             if (!anyOther) {
                 reverting = true
                 sv.isChecked = true
@@ -5241,7 +5486,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             if (reverting || rejectIfNoneLeft(swShake, isChecked)) return@setOnCheckedChangeListener
             isShakeEnabledCached = isChecked
             prefs.edit().putBoolean(KEY_TRIGGER_SHAKE, isChecked).apply()
+            syncShakeSensEnabled(isChecked)
             updateShakeSensorRegistration()
+            onChanged()
+        }
+        rgShakeSens.setOnCheckedChangeListener { group, checkedId ->
+            val rb = group.findViewById<RadioButton>(checkedId) ?: return@setOnCheckedChangeListener
+            val level = (rb.tag as? Int) ?: return@setOnCheckedChangeListener
+            prefs.edit().putInt(KEY_SHAKE_SENSITIVITY, level).apply()
+            val shakeG = resolveShakeThresholdG(level)
+            shakeThresholdSqCached = shakeG * shakeG
             onChanged()
         }
         swTriple.setOnCheckedChangeListener { _, isChecked ->
@@ -5250,14 +5504,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.edit().putBoolean(KEY_TRIGGER_TRIPLE_TAP, isChecked).apply()
             onChanged()
         }
+        swVolumeCombo.setOnCheckedChangeListener { _, isChecked ->
+            if (reverting || rejectIfNoneLeft(swVolumeCombo, isChecked)) return@setOnCheckedChangeListener
+            isVolumeComboEnabledCached = isChecked
+            if (!isChecked) resetVolumeComboState()
+            prefs.edit().putBoolean(KEY_TRIGGER_VOLUME_COMBO, isChecked).apply()
+            Toast.makeText(
+                this,
+                getString(if (isChecked) R.string.volume_combo_enabled else R.string.volume_combo_disabled),
+                Toast.LENGTH_SHORT
+            ).show()
+            onChanged()
+        }
 
         container.addView(swBtn)
         container.addView(swShake)
+        container.addView(rowShakeSens)
         container.addView(swTriple)
+        container.addView(swVolumeCombo)
 
         val dlg = newThemedAlertDialogBuilder()
             .setTitle("呼出方式设置（至少保留一项）")
-            .setView(container)
+            .setView(ScrollView(themedCtx).apply { addView(container) })
             .setPositiveButton("完成", null)
             .create()
         dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
@@ -5570,9 +5838,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.5.1" } ?: "1.5.1"
+            info.versionName?.trim()?.ifEmpty { "1.5.2" } ?: "1.5.2"
         } catch (_: Exception) {
-            "1.5.1"
+            "1.5.2"
         }
     }
 
@@ -6243,6 +6511,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             mainHandler.post {
                 if (isInPipModeNow()) updatePipStatusText()
                 if (generating && !isActivityResumed && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
+                    bgWatchdogStartMs = SystemClock.elapsedRealtime()
                     startBgWatchdog()
                 }
             }
@@ -6284,8 +6553,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     return
                 }
                 val elapsed = SystemClock.elapsedRealtime() - bgWatchdogStartMs
-                // 空闲状态下最长巡检 15 分钟以节省电量；若正在生成则持续跟进直至回复完成
-                if (!isGeneratingInWeb && elapsed > 900_000L) {
+                // 空闲状态下 5 分钟内 3s 巡检，5~60 分钟降频至 10s，超过 60 分钟停止省电；生成中持续 1.5s 跟进
+                if (!isGeneratingInWeb && elapsed > 3_600_000L) {
                     stopBgWatchdog()
                     return
                 }
@@ -6297,7 +6566,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     )
                 } catch (_: Exception) {
                 }
-                val nextDelay = if (isGeneratingInWeb) 1800L else 3000L
+                val nextDelay = when {
+                    isGeneratingInWeb -> 1500L
+                    elapsed <= 300_000L -> 3000L
+                    else -> 10_000L
+                }
                 mainHandler.postDelayed(this, nextDelay)
             }
         }
@@ -7593,6 +7866,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         ensureReplyNotificationChannels()
         val manager = getSystemService(Context.NOTIFICATION_SERVICE) as? NotificationManager ?: return
         val channelId = resolveChannelIdForMode(mode, vibrate)
+        val channelBlocked = Build.VERSION.SDK_INT >= Build.VERSION_CODES.O &&
+            manager.getNotificationChannel(channelId)?.importance == NotificationManager.IMPORTANCE_NONE
+        if (!manager.areNotificationsEnabled() || channelBlocked) {
+            if (vibrate) {
+                triggerReplyVibration(isPreview = false)
+            }
+            return
+        }
 
         val openIntent = Intent(this, MainActivity::class.java).apply {
             addFlags(Intent.FLAG_ACTIVITY_SINGLE_TOP or Intent.FLAG_ACTIVITY_REORDER_TO_FRONT)
@@ -7772,15 +8053,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 var bootTime = Date.now();
                 var wasGenerating = false;
                 var eventGenActive = false;
-                var userAbortedGen = false;
+                var userAbortedAt = 0;
                 var activeGenFetches = 0;
                 var streamStartedAt = 0;
                 var checkTimer = null;
                 var lastNotifiedKey = '';
+                var baselineInitialized = false;
                 var lastGeneratingSent = null;
                 var eventSourceHooked = false;
                 var obsBound = false;
                 var domCheckCount = 0;
+
+                function isUserAbortedActive() {
+                    if (!userAbortedAt) return false;
+                    if (Date.now() - userAbortedAt > 4000) {
+                        userAbortedAt = 0;
+                        return false;
+                    }
+                    return true;
+                }
 
                 function inBackground() {
                     return !!(window.__stInBackground || document.hidden);
@@ -7857,13 +8148,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 function syncBaselineFromDom() {
+                    var chat = document.getElementById('chat');
+                    if (!chat) return;
                     var info = getLastAiMessageInfo();
                     lastNotifiedKey = info ? info.sig : '';
+                    baselineInitialized = true;
                 }
 
                 function emitReplyFinishedIfNeeded(forceFromEvent, fallbackName) {
                     if (!forceFromEvent && (isGeneratingNow() || activeGenFetches > 0)) return false;
-                    if (userAbortedGen) {
+                    if (isUserAbortedActive()) {
                         syncBaselineFromDom();
                         return false;
                     }
@@ -7872,6 +8166,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         if (!forceFromEvent && info.sig === lastNotifiedKey) return false;
                         if (forceFromEvent && info.sig === lastNotifiedKey && (Date.now() - bootTime < 3000)) return false;
                         lastNotifiedKey = info.sig;
+                        baselineInitialized = true;
                         if (window.STReplyNotifyBridge) {
                             window.STReplyNotifyBridge.onReplyFinished(info.chName || fallbackName || '');
                         }
@@ -7885,7 +8180,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 function checkGenerationState(allowImmediateBgNotify) {
-                    // SSE 流启动后 1.5s 若 DOM/eventSource 仍未接管，自动释放 activeGenFetches 防卡死
+                    // SSE 流启动后 4s 若 DOM/eventSource 仍未接管，自动释放 activeGenFetches 防卡死
                     if (activeGenFetches > 0 && streamStartedAt > 0 && (Date.now() - streamStartedAt > 4000)) {
                         if (!isGeneratingNow()) {
                             activeGenFetches = 0;
@@ -7897,6 +8192,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     notifyNativeGenerating(generating);
 
                     if (generating) {
+                        if (!wasGenerating && userAbortedAt && (Date.now() - userAbortedAt > 600)) {
+                            userAbortedAt = 0;
+                        }
                         wasGenerating = true;
                         return;
                     }
@@ -7910,7 +8208,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         } else {
                             syncBaselineFromDom();
                         }
-                        userAbortedGen = false;
+                        userAbortedAt = 0;
                         return;
                     }
 
@@ -7930,18 +8228,29 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
 
                 window.__stSyncBgTransition = function() {
+                    tryHookSillyTavernEvents();
+                    bindTargetedObservers();
                     var generating = isGeneratingNow() || activeGenFetches > 0;
                     if (generating) {
+                        if (!userAbortedAt || Date.now() - userAbortedAt > 600) {
+                            userAbortedAt = 0;
+                        }
                         wasGenerating = true;
-                        userAbortedGen = false;
+                    } else {
+                        syncBaselineFromDom();
                     }
                     notifyNativeGenerating(generating);
                 };
 
                 // 供原生 Handler + WakeLock 定期唤醒调用，彻底突破 Chromium 后台定时器冻结
                 window.__stBgWatchdogCheck = function() {
+                    tryHookSillyTavernEvents();
+                    bindTargetedObservers();
                     var generating = isGeneratingNow() || activeGenFetches > 0;
                     if (generating) {
+                        if (!wasGenerating && userAbortedAt && (Date.now() - userAbortedAt > 600)) {
+                            userAbortedAt = 0;
+                        }
                         wasGenerating = true;
                         notifyNativeGenerating(true);
                         return;
@@ -7951,14 +8260,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         wasGenerating = false;
                         streamStartedAt = 0;
                         emitReplyFinishedIfNeeded(false, '');
-                        userAbortedGen = false;
+                        userAbortedAt = 0;
                         return;
                     }
                     // 兜底：覆盖快速非流式回复、Swipe、重生成、续写（只要签名发生变化且非用户手动停止）
-                    if (Date.now() - bootTime >= 3500 && !userAbortedGen) {
-                        var info = getLastAiMessageInfo();
-                        if (info && info.textLen > 0 && lastNotifiedKey !== '' && info.sig !== lastNotifiedKey) {
-                            emitReplyFinishedIfNeeded(false, '');
+                    if (Date.now() - bootTime >= 3500 && !isUserAbortedActive()) {
+                        if (!baselineInitialized) {
+                            syncBaselineFromDom();
+                        } else {
+                            var info = getLastAiMessageInfo();
+                            if (info && info.textLen > 0 && info.sig !== lastNotifiedKey) {
+                                emitReplyFinishedIfNeeded(false, '');
+                            }
                         }
                     }
                 };
@@ -7977,7 +8290,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
                         if (et.GENERATION_STARTED) {
                             es.on(et.GENERATION_STARTED, function() {
-                                userAbortedGen = false;
+                                userAbortedAt = 0;
                                 eventGenActive = true;
                                 wasGenerating = true;
                                 notifyNativeGenerating(true);
@@ -7985,7 +8298,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         }
                         if (et.GENERATION_STOPPED) {
                             es.on(et.GENERATION_STOPPED, function() {
-                                userAbortedGen = true;
+                                userAbortedAt = Date.now();
                                 eventGenActive = false;
                                 activeGenFetches = 0;
                                 wasGenerating = false;
@@ -8004,12 +8317,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                 } else {
                                     syncBaselineFromDom();
                                 }
-                                userAbortedGen = false;
+                                userAbortedAt = 0;
                             });
                         }
                         if (et.MESSAGE_RECEIVED) {
                             es.on(et.MESSAGE_RECEIVED, function() {
-                                if (inBackground() && !userAbortedGen) {
+                                if (inBackground() && !isUserAbortedActive()) {
                                     emitReplyFinishedIfNeeded(false, '');
                                 }
                             });
@@ -8019,7 +8332,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                                 eventGenActive = false;
                                 activeGenFetches = 0;
                                 wasGenerating = false;
-                                userAbortedGen = false;
+                                userAbortedAt = 0;
                                 notifyNativeGenerating(false);
                                 syncBaselineFromDom();
                             });
@@ -8034,7 +8347,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     var hookRetries = 0;
                     var hookInterval = setInterval(function() {
                         hookRetries++;
-                        if (tryHookSillyTavernEvents() || hookRetries >= 20) {
+                        if (tryHookSillyTavernEvents() || hookRetries >= 60) {
                             clearInterval(hookInterval);
                         }
                     }, 1000);
@@ -8062,7 +8375,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                             return origFetch.apply(window, arguments);
                         }
 
-                        userAbortedGen = false;
+                        userAbortedAt = 0;
                         activeGenFetches++;
                         wasGenerating = true;
                         notifyNativeGenerating(true);
@@ -8138,18 +8451,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 摇一摇手机触发设置弹窗（仅在开启“摇一摇手机呼出设置”开关时生效）
      */
     override fun onSensorChanged(event: SensorEvent?) {
-        if (!isShakeEnabledCached) return
+        if (!isShakeEnabledCached || settingsDialog?.isShowing == true || isInPipModeNow()) return
         if (event?.sensor?.type != Sensor.TYPE_ACCELEROMETER) return
         val x = event.values[0]
         val y = event.values[1]
         val z = event.values[2]
+        val g = SensorManager.GRAVITY_EARTH
+        val gSq = (x * x + y * y + z * z) / (g * g)
 
-        val gX = x / SensorManager.GRAVITY_EARTH
-        val gY = y / SensorManager.GRAVITY_EARTH
-        val gZ = z / SensorManager.GRAVITY_EARTH
-        val gForce = sqrt(gX * gX + gY * gY + gZ * gZ)
-
-        if (gForce > SHAKE_THRESHOLD_G) {
+        if (gSq > shakeThresholdSqCached) {
             val now = SystemClock.elapsedRealtime()
             if (now - lastShakeTime > SHAKE_DEBOUNCE_MS) {
                 lastShakeTime = now
@@ -8229,6 +8539,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         mainHandler.removeCallbacks(hidePasteBarRunnable)
         pasteAssistBar.visibility = View.GONE
+        resetVolumeComboState()
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
         sensorManager?.unregisterListener(this)
