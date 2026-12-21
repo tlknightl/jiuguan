@@ -167,7 +167,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val REPLY_NOTIFICATION_ID = 1002
         private val REPLY_VIBRATE_PATTERN = longArrayOf(0L, 180L, 100L, 180L)
 
-        // 设置面板呼出方式（四者可多选，但至少保留一项）+ 小齿轮可拖动位置记忆
+        // 设置面板呼出方式（五者可多选，但至少保留一项）+ 小齿轮可拖动位置记忆
         private const val KEY_SHOW_FLOATING_BTN = "show_floating_btn"
         private const val KEY_GEAR_POS_X_RATIO = "gear_pos_x_ratio"
         private const val KEY_GEAR_POS_Y_RATIO = "gear_pos_y_ratio"
@@ -175,6 +175,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_SHAKE_SENSITIVITY = "shake_sensitivity"
         private const val KEY_TRIGGER_TRIPLE_TAP = "trigger_triple_tap"
         private const val KEY_TRIGGER_VOLUME_COMBO = "trigger_volume_combo"
+        private const val KEY_TRIGGER_VOLUME_DOUBLE_TAP = "trigger_volume_double_tap"
 
         // 极简可拖动电量百分比浮标持久化键与字号范围
         private const val KEY_SHOW_BATTERY = "show_battery_indicator"
@@ -227,6 +228,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val VOLUME_COMBO_HOLD_MAX_MS = 2500L
         private const val VOLUME_COMBO_TAP_GRACE_MS = 240L
         private const val VOLUME_COMBO_FOCUS_GUARD_MS = 1500L
+        private const val VOLUME_DOUBLE_TAP_WINDOW_MS = 380L
+        private const val VOLUME_DOUBLE_TAP_MIN_MS = 40L
     }
 
     private lateinit var prefs: SharedPreferences
@@ -343,18 +346,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isTripleTapEnabledCached = false
     private var isShakeEnabledCached = true
     private var isVolumeComboEnabledCached = false
+    private var isVolumeDoubleTapEnabledCached = false
     private var shakeThresholdSqCached = SHAKE_THRESHOLD_MEDIUM_G * SHAKE_THRESHOLD_MEDIUM_G
     private var isPerfModeEnabledCached = false
     private var isPowerSaverEnabledCached = false
     private var isPipKeepAliveEnabledCached = false
 
-    // 同时按音量上下键呼出/关闭菜单状态
+    // 音量键呼出/关闭菜单状态（同按 + 连点两下音量上/下键）
     private var isVolUpDown = false
     private var isVolDownDown = false
     private var volUpDownEventTime = 0L
     private var volDownDownEventTime = 0L
     private var lastVolKeyEventUptimeMs = 0L
     private var volComboTriggered = false
+    private var lastSingleVolKeyCode = 0
+    private var lastSingleVolKeyTime = 0L
+    private var volDoubleTapSwallowCode = 0
 
     // 记录上次系统夜间模式掩码，供 configChanges 拦截 uiMode 时同步刷新主题资源
     private var lastUiNightModeMask: Int = Configuration.UI_MODE_NIGHT_UNDEFINED
@@ -587,6 +594,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isTripleTapEnabledCached = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
         isShakeEnabledCached = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
         isVolumeComboEnabledCached = prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)
+        isVolumeDoubleTapEnabledCached = prefs.getBoolean(KEY_TRIGGER_VOLUME_DOUBLE_TAP, false)
         val initShakeG = resolveShakeThresholdG(getShakeSensitivityLevel())
         shakeThresholdSqCached = initShakeG * initShakeG
         isPerfModeEnabledCached = prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
@@ -915,6 +923,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         volUpDownEventTime = 0L
         volDownDownEventTime = 0L
         volComboTriggered = false
+        lastSingleVolKeyCode = 0
+        lastSingleVolKeyTime = 0L
+        volDoubleTapSwallowCode = 0
     }
 
     private fun toggleSettingsDialogByVolumeCombo() {
@@ -929,7 +940,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     private fun handleVolumeComboKeyEvent(event: KeyEvent): Boolean {
-        if (!isVolumeComboEnabledCached || isInPipModeNow()) return false
+        if ((!isVolumeComboEnabledCached && !isVolumeDoubleTapEnabledCached) || isInPipModeNow()) {
+            return false
+        }
         val keyCode = event.keyCode
         if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
             return false
@@ -949,28 +962,52 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 if (!isVolUpDown && !isVolDownDown && volComboTriggered) {
                     volComboTriggered = false
                 }
+                if (lastSingleVolKeyTime > 0L && (eventMs - lastSingleVolKeyTime > VOLUME_COMBO_HOLD_MAX_MS)) {
+                    lastSingleVolKeyCode = 0
+                    lastSingleVolKeyTime = 0L
+                    volDoubleTapSwallowCode = 0
+                }
                 if (event.repeatCount > 0) {
-                    return volComboTriggered
+                    return volComboTriggered || volDoubleTapSwallowCode == keyCode
                 }
-                if (isUp) {
-                    isVolUpDown = true
-                    volUpDownEventTime = eventMs
-                } else {
-                    isVolDownDown = true
-                    volDownDownEventTime = eventMs
+                if (isVolumeComboEnabledCached) {
+                    if (isUp) {
+                        isVolUpDown = true
+                        volUpDownEventTime = eventMs
+                    } else {
+                        isVolDownDown = true
+                        volDownDownEventTime = eventMs
+                    }
+                    if (volComboTriggered) {
+                        return true
+                    }
+                    val bothHeld = isVolUpDown && isVolDownDown
+                    val microStagger = volUpDownEventTime > 0L && volDownDownEventTime > 0L &&
+                        abs(volUpDownEventTime - volDownDownEventTime) <= VOLUME_COMBO_TAP_GRACE_MS
+                    if (bothHeld || microStagger) {
+                        volComboTriggered = true
+                        volUpDownEventTime = 0L
+                        volDownDownEventTime = 0L
+                        lastSingleVolKeyCode = 0
+                        lastSingleVolKeyTime = 0L
+                        volDoubleTapSwallowCode = 0
+                        mainHandler.post { toggleSettingsDialogByVolumeCombo() }
+                        return true
+                    }
                 }
-                if (volComboTriggered) {
-                    return true
-                }
-                val bothHeld = isVolUpDown && isVolDownDown
-                val microStagger = volUpDownEventTime > 0L && volDownDownEventTime > 0L &&
-                    abs(volUpDownEventTime - volDownDownEventTime) <= VOLUME_COMBO_TAP_GRACE_MS
-                if (bothHeld || microStagger) {
-                    volComboTriggered = true
-                    volUpDownEventTime = 0L
-                    volDownDownEventTime = 0L
-                    mainHandler.post { toggleSettingsDialogByVolumeCombo() }
-                    return true
+                if (isVolumeDoubleTapEnabledCached && !volComboTriggered) {
+                    val dt = eventMs - lastSingleVolKeyTime
+                    if (lastSingleVolKeyCode == keyCode && dt in VOLUME_DOUBLE_TAP_MIN_MS..VOLUME_DOUBLE_TAP_WINDOW_MS) {
+                        lastSingleVolKeyCode = 0
+                        lastSingleVolKeyTime = 0L
+                        volUpDownEventTime = 0L
+                        volDownDownEventTime = 0L
+                        volDoubleTapSwallowCode = keyCode
+                        mainHandler.post { toggleSettingsDialogByVolumeCombo() }
+                        return true
+                    }
+                    lastSingleVolKeyCode = keyCode
+                    lastSingleVolKeyTime = eventMs
                 }
                 false
             }
@@ -980,11 +1017,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 } else {
                     isVolDownDown = false
                 }
-                val swallow = volComboTriggered
+                val comboSwallow = volComboTriggered
                 if (!isVolUpDown && !isVolDownDown) {
                     volComboTriggered = false
                 }
-                swallow
+                val doubleTapSwallow = volDoubleTapSwallowCode == keyCode
+                if (doubleTapSwallow) {
+                    volDoubleTapSwallowCode = 0
+                }
+                comboSwallow || doubleTapSwallow
             }
             else -> false
         }
@@ -1112,12 +1153,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val hasShake = prefs.getBoolean(KEY_TRIGGER_SHAKE, true)
         val hasTripleTap = prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)
         val hasVolumeCombo = prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)
-        if (!hasGear && !hasShake && !hasTripleTap && !hasVolumeCombo) {
+        val hasVolumeDoubleTap = prefs.getBoolean(KEY_TRIGGER_VOLUME_DOUBLE_TAP, false)
+        if (!hasGear && !hasShake && !hasTripleTap && !hasVolumeCombo && !hasVolumeDoubleTap) {
             prefs.edit().putBoolean(KEY_SHOW_FLOATING_BTN, true).apply()
         }
         isTripleTapEnabledCached = hasTripleTap
         isShakeEnabledCached = hasShake
         isVolumeComboEnabledCached = hasVolumeCombo
+        isVolumeDoubleTapEnabledCached = hasVolumeDoubleTap
         val shakeG = resolveShakeThresholdG(getShakeSensitivityLevel())
         shakeThresholdSqCached = shakeG * shakeG
     }
@@ -4729,9 +4772,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ivPowerSaver.setColorFilter(if (powerOn) palette.accent else palette.textSecondary)
             tvPowerSaverTitle.setTextColor(palette.textPrimary)
             tvPowerSaverSubtitle.text = if (powerOn) {
-                "省电生效 · 60Hz与低功耗后台 · 不调亮度"
+                "省电生效 · 60Hz与低功耗后台"
             } else {
-                "锁定60Hz · 降功耗去动画 · 不调屏幕亮度"
+                "锁定60Hz · 降功耗去动画"
             }
             tvPowerSaverSubtitle.setTextColor(palette.textSecondary)
             dotPowerSaver.background = palette.indicatorDot(if (powerOn) palette.statusOn else palette.statusOff)
@@ -4802,6 +4845,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             if (prefs.getBoolean(KEY_TRIGGER_TRIPLE_TAP, false)) triggerParts.add("三连击")
             if (prefs.getBoolean(KEY_TRIGGER_VOLUME_COMBO, false)) triggerParts.add("音量双键")
+            if (prefs.getBoolean(KEY_TRIGGER_VOLUME_DOUBLE_TAP, false)) triggerParts.add("连点音量键")
             tvRowTriggerSummary.text = triggerParts.joinToString(" · ")
 
             tvRowUpdateVersion.text = "v${getCurrentAppVersionName()}"
@@ -5558,10 +5602,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             setPadding(0, dp(8), 0, 0)
         }
         val tvVolumeComboHint = TextView(themedCtx).apply {
-            text = "若部分机型系统占用双键（如无障碍快捷键），请改用其他方式"
+            text = "可先按住一端再按另一端触发（部分系统会拦截纯同时按）"
             textSize = 11.5f
             alpha = 0.7f
             setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
+        val swVolumeDoubleTap = SwitchCompat(themedCtx).apply {
+            text = getString(R.string.trigger_volume_double_tap)
+            isChecked = prefs.getBoolean(KEY_TRIGGER_VOLUME_DOUBLE_TAP, false)
+            textSize = 14f
+            setPadding(0, dp(8), 0, 0)
         }
 
         var reverting = false
@@ -5570,7 +5620,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val anyOther = (sv !== swBtn && swBtn.isChecked) ||
                 (sv !== swShake && swShake.isChecked) ||
                 (sv !== swTriple && swTriple.isChecked) ||
-                (sv !== swVolumeCombo && swVolumeCombo.isChecked)
+                (sv !== swVolumeCombo && swVolumeCombo.isChecked) ||
+                (sv !== swVolumeDoubleTap && swVolumeDoubleTap.isChecked)
             if (!anyOther) {
                 reverting = true
                 sv.isChecked = true
@@ -5612,11 +5663,33 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         swVolumeCombo.setOnCheckedChangeListener { _, isChecked ->
             if (reverting || rejectIfNoneLeft(swVolumeCombo, isChecked)) return@setOnCheckedChangeListener
             isVolumeComboEnabledCached = isChecked
-            if (!isChecked) resetVolumeComboState()
+            if (!isChecked) {
+                isVolUpDown = false
+                isVolDownDown = false
+                volUpDownEventTime = 0L
+                volDownDownEventTime = 0L
+                volComboTriggered = false
+            }
             prefs.edit().putBoolean(KEY_TRIGGER_VOLUME_COMBO, isChecked).apply()
             Toast.makeText(
                 this,
                 getString(if (isChecked) R.string.volume_combo_enabled else R.string.volume_combo_disabled),
+                Toast.LENGTH_SHORT
+            ).show()
+            onChanged()
+        }
+        swVolumeDoubleTap.setOnCheckedChangeListener { _, isChecked ->
+            if (reverting || rejectIfNoneLeft(swVolumeDoubleTap, isChecked)) return@setOnCheckedChangeListener
+            isVolumeDoubleTapEnabledCached = isChecked
+            if (!isChecked) {
+                lastSingleVolKeyCode = 0
+                lastSingleVolKeyTime = 0L
+                volDoubleTapSwallowCode = 0
+            }
+            prefs.edit().putBoolean(KEY_TRIGGER_VOLUME_DOUBLE_TAP, isChecked).apply()
+            Toast.makeText(
+                this,
+                getString(if (isChecked) R.string.volume_double_tap_enabled else R.string.volume_double_tap_disabled),
                 Toast.LENGTH_SHORT
             ).show()
             onChanged()
@@ -5628,6 +5701,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(swTriple)
         container.addView(swVolumeCombo)
         container.addView(tvVolumeComboHint)
+        container.addView(swVolumeDoubleTap)
 
         val dlg = newThemedAlertDialogBuilder()
             .setTitle("呼出方式设置（至少保留一项）")

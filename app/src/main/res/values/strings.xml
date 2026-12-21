@@ -22,6 +22,7 @@
     <string name="shake_sensitivity_label">摇一摇灵敏度</string>
     <string name="trigger_triple_tap">三连击屏幕呼出设置</string>
     <string name="trigger_volume_combo">同时按音量上下键呼出设置</string>
+    <string name="trigger_volume_double_tap">连点两下音量上/下键呼出设置</string>
     <string name="trigger_min_one_toast">至少需要保留一种设置呼出方式</string>
     <string name="show_battery_indicator">显示电量百分比</string>
     <string name="battery_size_label">电量字号大小</string>
@@ -39,6 +40,8 @@
     <string name="shake_disabled">已关闭摇一摇呼出设置</string>
     <string name="volume_combo_enabled">已开启音量上下键呼出设置（再同按一次可关闭）</string>
     <string name="volume_combo_disabled">已关闭音量上下键呼出设置</string>
+    <string name="volume_double_tap_enabled">已开启连点音量上/下键呼出设置（再连点两下可关闭）</string>
+    <string name="volume_double_tap_disabled">已关闭连点音量上/下键呼出设置</string>
     <string name="btn_save_and_load">保存并连接</string>
     <string name="btn_reload">刷新当前页</string>
     <string name="btn_cancel">取消</string>
@@ -70,7 +73,7 @@
     <string name="perf_mode_enabled">已开启性能全开模式（高刷 · 去模糊 · 图片异步懒加载）</string>
     <string name="perf_mode_disabled">已切换为标准模式（基础优化仍保持开启）</string>
     <string name="power_saver_title">省电模式</string>
-    <string name="power_saver_enabled">已开启省电模式（锁定60Hz · 降功耗去动画 · 释放高耗Wi-Fi锁 · 不调亮度）</string>
+    <string name="power_saver_enabled">已开启省电模式（锁定60Hz · 降功耗去动画 · 释放高耗Wi-Fi锁）</string>
     <string name="power_saver_disabled">已关闭省电模式</string>
     <string name="pip_keep_alive_title">小窗后台保活</string>
     <string name="pip_keep_alive_enabled">已开启小窗保活（切后台自动缩为小窗，全力运行不冻结）</string>
