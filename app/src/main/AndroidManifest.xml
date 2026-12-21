@@ -50,6 +50,13 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <!-- Termux / 外部自定义协议一键拉起：stviewer://open?url=http://127.0.0.1:8000 -->
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="stviewer" />
+            </intent-filter>
         </activity>
 
         <!-- 后台保活前台服务（防止切屏或息屏时被系统杀后台中断酒馆生成） -->

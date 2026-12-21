@@ -690,17 +690,24 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
         setupBackPressInterceptor()
 
-        // 7. 检查本地持久化保存的酒馆地址/书签：首次打开弹出控制台，已保存则直接加载
-        val initialBookmarks = TavernBookmarkStore.loadBookmarks(prefs)
-        val activeBookmark = TavernBookmarkStore.getActiveBookmark(prefs, initialBookmarks)
-        val effectiveInitialUrl = savedUrl.ifEmpty { activeBookmark?.url.orEmpty() }
-        if (effectiveInitialUrl.isEmpty()) {
-            showSettingsDialog(isFirstLaunch = true)
+        // 7. 检查是否通过 stviewer:// 协议带地址拉起，否则加载本地保存的酒馆地址/书签
+        val deepLinkUrlHandled = if (savedInstanceState == null) {
+            handleIncomingDeepLink(intent, isFromCreate = true)
         } else {
-            if (savedUrl.isEmpty()) {
-                prefs.edit().putString(KEY_SERVER_URL, effectiveInitialUrl).apply()
+            false
+        }
+        if (!deepLinkUrlHandled) {
+            val initialBookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+            val activeBookmark = TavernBookmarkStore.getActiveBookmark(prefs, initialBookmarks)
+            val effectiveInitialUrl = savedUrl.ifEmpty { activeBookmark?.url.orEmpty() }
+            if (effectiveInitialUrl.isEmpty()) {
+                showSettingsDialog(isFirstLaunch = true)
+            } else {
+                if (savedUrl.isEmpty()) {
+                    prefs.edit().putString(KEY_SERVER_URL, effectiveInitialUrl).apply()
+                }
+                loadTavernUrl(effectiveInitialUrl)
             }
-            loadTavernUrl(effectiveInitialUrl)
         }
 
         // 8. 启动后自动检查 GitHub 是否有新版本发布（可通过设置中的“启动时自动检查更新”开关控制）
@@ -3967,6 +3974,93 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun dpF(value: Int): Float =
         value * resources.displayMetrics.density
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        handleIncomingDeepLink(intent, isFromCreate = false)
+    }
+
+    private fun isLocalOrPrivateHost(rawHost: String): Boolean {
+        val host = rawHost.trim().lowercase(Locale.ROOT).trim('[', ']')
+        if (host == "localhost" || host == "::1" || host.endsWith(".local")) return true
+        val parts = host.split('.')
+        if (parts.size == 4) {
+            val nums = parts.map { it.toIntOrNull() ?: return false }
+            if (nums.all { it in 0..255 }) {
+                val a = nums[0]
+                val b = nums[1]
+                if (a == 127 || a == 10) return true
+                if (a == 192 && b == 168) return true
+                if (a == 172 && b in 16..31) return true
+            }
+        }
+        return false
+    }
+
+    /**
+     * 解析并处理 stviewer://open?url=http://127.0.0.1:8000(&label=...) 外部拉起请求。
+     * 安全限制：仅放行 http/https 且含合法 host 的地址；已保存书签或本机/局域网地址直接切换加载，
+     * 未知外网地址弹出确认框防止被恶意链接劫持。
+     * 返回 true 表示已直接处理初始页面加载（onCreate 无需重复加载默认地址）。
+     */
+    private fun handleIncomingDeepLink(incoming: Intent?, isFromCreate: Boolean): Boolean {
+        if (incoming?.action != Intent.ACTION_VIEW) return false
+        val data = incoming.data ?: return false
+        if (!data.scheme.equals("stviewer", ignoreCase = true)) return false
+        val host = data.host?.trim().orEmpty()
+        if (host.isNotEmpty() && !host.equals("open", ignoreCase = true)) return false
+
+        val rawUrl = data.getQueryParameter("url")?.trim().orEmpty()
+        if (rawUrl.isEmpty()) return false
+
+        val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
+        val targetScheme = parsed.scheme?.lowercase(Locale.ROOT).orEmpty()
+        val targetHost = parsed.host?.trim().orEmpty()
+        if ((targetScheme != "http" && targetScheme != "https") || targetHost.isEmpty()) {
+            return false
+        }
+
+        val rawLabel = data.getQueryParameter("label")?.trim().orEmpty()
+        val bookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+        val normalizedKey = rawUrl.trimEnd('/')
+        val existing = bookmarks.firstOrNull {
+            it.url.trim().trimEnd('/').equals(normalizedKey, ignoreCase = true)
+        }
+
+        fun activateAndLoad(saveBookmark: Boolean) {
+            if (existing != null) {
+                TavernBookmarkStore.setActiveBookmark(prefs, existing)
+            } else if (saveBookmark) {
+                TavernBookmarkStore.ensureBookmarkForUrl(prefs, rawLabel, rawUrl)
+            }
+            if (!isFromCreate) {
+                activeSubConsoleDialog?.dismiss()
+                settingsDialog?.dismiss()
+            }
+            loadTavernUrl(rawUrl)
+        }
+
+        if (existing != null || isLocalOrPrivateHost(targetHost)) {
+            activateAndLoad(saveBookmark = existing == null)
+            return true
+        }
+
+        // 未知外网地址：弹窗确认后再打开，避免恶意网页通过 stviewer:// 静默覆盖默认酒馆
+        mainHandler.post {
+            if (isFinishing || isDestroyed) return@post
+            val dlg = newThemedAlertDialogBuilder()
+                .setTitle("打开外部链接？")
+                .setMessage("检测到来自外部的酒馆地址：\n$rawUrl\n\n是否切换到该地址并保存为书签？")
+                .setPositiveButton("打开并保存") { _, _ -> activateAndLoad(saveBookmark = true) }
+                .setNeutralButton("仅本次打开") { _, _ -> activateAndLoad(saveBookmark = false) }
+                .setNegativeButton("取消", null)
+                .create()
+            dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+            dlg.show()
+        }
+        return false
+    }
+
     private fun loadTavernUrl(rawUrl: String) {
         val finalUrl = normalizeServerUrl(rawUrl)
         if (finalUrl.isEmpty()) {
@@ -6018,9 +6112,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.5.2" } ?: "1.5.2"
+            info.versionName?.trim()?.ifEmpty { "1.5.3" } ?: "1.5.3"
         } catch (_: Exception) {
-            "1.5.2"
+            "1.5.3"
         }
     }
 
