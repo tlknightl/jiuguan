@@ -546,6 +546,77 @@
                 </LinearLayout>
             </LinearLayout>
 
+            <!-- 省电模式全宽快捷开关条（锁定60Hz · 降功耗去动画 · 释放高耗Wi-Fi锁 · 不调屏幕亮度） -->
+            <LinearLayout
+                android:id="@+id/cardPowerSaverMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="8dp"
+                android:clickable="true"
+                android:focusable="true"
+                android:gravity="center_vertical"
+                android:orientation="horizontal"
+                android:paddingStart="14dp"
+                android:paddingTop="11dp"
+                android:paddingEnd="14dp"
+                android:paddingBottom="11dp">
+
+                <ImageView
+                    android:id="@+id/ivPowerSaver"
+                    android:layout_width="20dp"
+                    android:layout_height="20dp"
+                    android:src="@drawable/ic_console_battery" />
+
+                <LinearLayout
+                    android:layout_width="0dp"
+                    android:layout_height="wrap_content"
+                    android:layout_marginStart="12dp"
+                    android:layout_marginEnd="10dp"
+                    android:layout_weight="1"
+                    android:orientation="vertical">
+
+                    <TextView
+                        android:id="@+id/tvPowerSaverTitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="@string/power_saver_title"
+                        android:textSize="13.5sp"
+                        android:textStyle="bold" />
+
+                    <TextView
+                        android:id="@+id/tvPowerSaverSubtitle"
+                        android:layout_width="match_parent"
+                        android:layout_height="wrap_content"
+                        android:layout_marginTop="2dp"
+                        android:ellipsize="end"
+                        android:maxLines="1"
+                        android:text="锁定60Hz · 降功耗去动画 · 不调屏幕亮度"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <LinearLayout
+                    android:layout_width="wrap_content"
+                    android:layout_height="wrap_content"
+                    android:gravity="center_vertical"
+                    android:orientation="horizontal">
+
+                    <View
+                        android:id="@+id/dotPowerSaver"
+                        android:layout_width="6dp"
+                        android:layout_height="6dp"
+                        android:layout_marginEnd="5dp" />
+
+                    <TextView
+                        android:id="@+id/tvPowerSaverStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="已关闭"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+            </LinearLayout>
+
             <!-- 小窗后台保活（画中画）：让 WebView 保持 VISIBLE/PAUSED，防止切后台被 Chromium 降频冻结 -->
             <LinearLayout
                 android:id="@+id/cardPipKeepAlive"

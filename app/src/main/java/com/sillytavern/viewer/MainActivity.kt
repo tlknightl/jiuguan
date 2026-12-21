@@ -140,6 +140,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_BACK_IN_PAGE_NAV = "back_in_page_nav"
         private const val KEY_OPEN_EXTERNAL_BROWSER = "open_external_browser"
         private const val KEY_PERFORMANCE_MODE = "performance_mode"
+        private const val KEY_POWER_SAVER_MODE = "power_saver_mode"
         private const val KEY_PIP_KEEP_ALIVE = "pip_keep_alive"
         private const val KEY_PIP_AUTO_BY_PERF = "pip_auto_by_perf"
         private const val KEY_PIP_USER_OPT_OUT = "pip_user_opt_out"
@@ -223,7 +224,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val SHAKE_THRESHOLD_MEDIUM_G = 2.05f
         private const val SHAKE_THRESHOLD_HIGH_G = 1.75f
         private const val SHAKE_DEBOUNCE_MS = 1200L
-        private const val VOLUME_COMBO_WINDOW_MS = 350L
+        private const val VOLUME_COMBO_HOLD_MAX_MS = 2500L
+        private const val VOLUME_COMBO_TAP_GRACE_MS = 240L
+        private const val VOLUME_COMBO_FOCUS_GUARD_MS = 1500L
     }
 
     private lateinit var prefs: SharedPreferences
@@ -342,13 +345,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isVolumeComboEnabledCached = false
     private var shakeThresholdSqCached = SHAKE_THRESHOLD_MEDIUM_G * SHAKE_THRESHOLD_MEDIUM_G
     private var isPerfModeEnabledCached = false
+    private var isPowerSaverEnabledCached = false
     private var isPipKeepAliveEnabledCached = false
 
     // 同时按音量上下键呼出/关闭菜单状态
     private var isVolUpDown = false
     private var isVolDownDown = false
-    private var volUpDownTime = 0L
-    private var volDownDownTime = 0L
+    private var volUpDownEventTime = 0L
+    private var volDownDownEventTime = 0L
+    private var lastVolKeyEventUptimeMs = 0L
     private var volComboTriggered = false
 
     // 记录上次系统夜间模式掩码，供 configChanges 拦截 uiMode 时同步刷新主题资源
@@ -585,6 +590,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val initShakeG = resolveShakeThresholdG(getShakeSensitivityLevel())
         shakeThresholdSqCached = initShakeG * initShakeG
         isPerfModeEnabledCached = prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
+        isPowerSaverEnabledCached = prefs.getBoolean(KEY_POWER_SAVER_MODE, false)
+        if (isPerfModeEnabledCached && isPowerSaverEnabledCached) {
+            isPerfModeEnabledCached = false
+            prefs.edit().putBoolean(KEY_PERFORMANCE_MODE, false).apply()
+        }
+        KeepAliveService.setPowerSaver(isPowerSaverEnabledCached)
         isPipKeepAliveEnabledCached = canUsePip() && prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
@@ -662,10 +673,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         // 5. 配置 WebView（放行局域网 HTTP、DOMStorage、文件导入 onShowFileChooser、文件导出 DownloadListener & Blob 桥接）
         setupWebView()
-        applyPerformanceMode(isPerfModeEnabledCached, injectWeb = false)
+        applyPowerModeState(injectWeb = false)
         updatePictureInPictureParams()
         if (isPipKeepAliveEnabledCached) {
-            KeepAliveService.start(this)
+            KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
         }
 
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
@@ -890,13 +901,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (hasFocus && !isInPipModeNow()) {
             hideSystemBars()
         } else if (!hasFocus && settingsDialog?.isShowing != true && activeSubConsoleDialog?.isShowing != true) {
-            resetVolumeComboState()
+            val recentlyPressedVol = lastVolKeyEventUptimeMs > 0L &&
+                (SystemClock.uptimeMillis() - lastVolKeyEventUptimeMs) <= VOLUME_COMBO_FOCUS_GUARD_MS
+            if (!recentlyPressedVol) {
+                resetVolumeComboState()
+            }
         }
     }
 
     private fun resetVolumeComboState() {
         isVolUpDown = false
         isVolDownDown = false
+        volUpDownEventTime = 0L
+        volDownDownEventTime = 0L
         volComboTriggered = false
     }
 
@@ -918,25 +935,41 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             return false
         }
         val isUp = keyCode == KeyEvent.KEYCODE_VOLUME_UP
+        val eventMs = if (event.eventTime > 0L) event.eventTime else SystemClock.uptimeMillis()
+        lastVolKeyEventUptimeMs = eventMs
         return when (event.action) {
             KeyEvent.ACTION_DOWN -> {
+                // 清理超过 2.5s 未收到 ACTION_UP 的陈旧按键状态，防止系统吞键后卡死
+                if (isVolUpDown && (eventMs - volUpDownEventTime > VOLUME_COMBO_HOLD_MAX_MS)) {
+                    isVolUpDown = false
+                }
+                if (isVolDownDown && (eventMs - volDownDownEventTime > VOLUME_COMBO_HOLD_MAX_MS)) {
+                    isVolDownDown = false
+                }
+                if (!isVolUpDown && !isVolDownDown && volComboTriggered) {
+                    volComboTriggered = false
+                }
                 if (event.repeatCount > 0) {
                     return volComboTriggered
                 }
-                val now = SystemClock.elapsedRealtime()
                 if (isUp) {
                     isVolUpDown = true
-                    volUpDownTime = now
+                    volUpDownEventTime = eventMs
                 } else {
                     isVolDownDown = true
-                    volDownDownTime = now
+                    volDownDownEventTime = eventMs
                 }
                 if (volComboTriggered) {
                     return true
                 }
-                if (isVolUpDown && isVolDownDown && abs(volUpDownTime - volDownDownTime) <= VOLUME_COMBO_WINDOW_MS) {
+                val bothHeld = isVolUpDown && isVolDownDown
+                val microStagger = volUpDownEventTime > 0L && volDownDownEventTime > 0L &&
+                    abs(volUpDownEventTime - volDownDownEventTime) <= VOLUME_COMBO_TAP_GRACE_MS
+                if (bothHeld || microStagger) {
                     volComboTriggered = true
-                    toggleSettingsDialogByVolumeCombo()
+                    volUpDownEventTime = 0L
+                    volDownDownEventTime = 0L
+                    mainHandler.post { toggleSettingsDialogByVolumeCombo() }
                     return true
                 }
                 false
@@ -1119,7 +1152,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     @SuppressLint("BatteryLife")
     private fun applyKeepBackgroundAlive(enabled: Boolean, askBatteryOptimization: Boolean) {
         if (enabled) {
-            KeepAliveService.start(this)
+            KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
             if (askBatteryOptimization && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
                 try {
                     val pm = getSystemService(Context.POWER_SERVICE) as? PowerManager
@@ -2095,12 +2128,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         injectPasteAssistScript()
                         injectReplyNotifyScript()
                         injectPerformanceModeScript(isPerfModeEnabledCached)
-                        if (isPerfModeEnabledCached) {
+                        injectPowerSaverModeScript(isPowerSaverEnabledCached)
+                        if (isPerfModeEnabledCached || isPowerSaverEnabledCached) {
                             mainHandler.postDelayed({
                                 if (!mainWebViewDestroyed && !isFinishing && !isDestroyed) {
                                     runCatching {
                                         webView.evaluateJavascript(
-                                            "window.__stPerfModeActive && window.__stOptimizePerfImages && window.__stOptimizePerfImages();",
+                                            "(window.__stPerfModeActive || window.__stPowerSaverActive) && window.__stOptimizePerfImages && window.__stOptimizePerfImages();",
                                             null
                                         )
                                     }
@@ -4142,6 +4176,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val dotPerfMode = dialogView.findViewById<View>(R.id.dotPerfMode)
         val tvPerfModeStatus = dialogView.findViewById<TextView>(R.id.tvPerfModeStatus)
 
+        val cardPowerSaverMode = dialogView.findViewById<LinearLayout>(R.id.cardPowerSaverMode)
+        val ivPowerSaver = dialogView.findViewById<ImageView>(R.id.ivPowerSaver)
+        val tvPowerSaverTitle = dialogView.findViewById<TextView>(R.id.tvPowerSaverTitle)
+        val tvPowerSaverSubtitle = dialogView.findViewById<TextView>(R.id.tvPowerSaverSubtitle)
+        val dotPowerSaver = dialogView.findViewById<View>(R.id.dotPowerSaver)
+        val tvPowerSaverStatus = dialogView.findViewById<TextView>(R.id.tvPowerSaverStatus)
+
         val cardPipKeepAlive = dialogView.findViewById<LinearLayout>(R.id.cardPipKeepAlive)
         val ivPipKeepAlive = dialogView.findViewById<ImageView>(R.id.ivPipKeepAlive)
         val tvPipKeepAliveTitle = dialogView.findViewById<TextView>(R.id.tvPipKeepAliveTitle)
@@ -4319,7 +4360,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.titleSizeSp?.let { tvConsoleTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, it) }
             cfg.tileTitleSizeSp?.let { sz ->
-                listOf(tvTileScreenOnTitle, tvTileBgAliveTitle, tvTileReplyNotifyTitle, tvTileBackNavTitle, tvPerfModeTitle, tvPipKeepAliveTitle).forEach {
+                listOf(tvTileScreenOnTitle, tvTileBgAliveTitle, tvTileReplyNotifyTitle, tvTileBackNavTitle, tvPerfModeTitle, tvPowerSaverTitle, tvPipKeepAliveTitle).forEach {
                     it.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
                 }
             }
@@ -4331,7 +4372,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             cfg.summarySizeSp?.let { sz ->
                 listOf(
                     tvTileScreenOnStatus, tvTileBgAliveStatus, tvTileReplyNotifyStatus, tvTileBackNavStatus,
-                    tvPerfModeSubtitle, tvPerfModeStatus, tvPipKeepAliveSubtitle, tvPipKeepAliveStatus,
+                    tvPerfModeSubtitle, tvPerfModeStatus, tvPowerSaverSubtitle, tvPowerSaverStatus, tvPipKeepAliveSubtitle, tvPipKeepAliveStatus,
                     tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary, tvRowUpdateVersion
                 ).forEach {
                     it.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
@@ -4370,6 +4411,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val sgPx = dp(sgDp)
                 (sectionTilesGrid.layoutParams as? LinearLayout.LayoutParams)?.topMargin = sgPx
                 (cardPerformanceMode.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(4)).coerceAtLeast(dp(4))
+                (cardPowerSaverMode.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(6)).coerceAtLeast(dp(4))
                 (cardPipKeepAlive.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(6)).coerceAtLeast(dp(4))
                 (cardConsoleRows.layoutParams as? LinearLayout.LayoutParams)?.topMargin = sgPx
             }
@@ -4380,6 +4422,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
                 val vPad = (p - dp(2)).coerceAtLeast(dp(6))
                 cardPerformanceMode.setPadding(p, vPad, p, vPad)
+                cardPowerSaverMode.setPadding(p, vPad, p, vPad)
                 cardPipKeepAlive.setPadding(p, vPad, p, vPad)
             }
             cfg.rowMinHeightDp?.let { mhDp ->
@@ -4406,7 +4449,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.showStatusDots?.let { show ->
                 val vis = if (show) View.VISIBLE else View.GONE
-                listOf(dotTileScreenOn, dotTileBgAlive, dotTileReplyNotify, dotTileBackNav, dotPerfMode, dotPipKeepAlive).forEach {
+                listOf(dotTileScreenOn, dotTileBgAlive, dotTileReplyNotify, dotTileBackNav, dotPerfMode, dotPowerSaver, dotPipKeepAlive).forEach {
                     it.visibility = vis
                 }
             }
@@ -4415,6 +4458,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.hiddenSections?.let { hidden ->
                 if ("perf" in hidden) cardPerformanceMode.visibility = View.GONE
+                if ("power" in hidden) cardPowerSaverMode.visibility = View.GONE
                 if ("pip" in hidden) cardPipKeepAlive.visibility = View.GONE
                 if ("footer" in hidden) tvConsoleFooterHint.visibility = View.GONE
                 if ("easter" in hidden) {
@@ -4427,6 +4471,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     "bookmarks" to layoutBookmarksSection,
                     "tiles" to sectionTilesGrid,
                     "perf" to cardPerformanceMode,
+                    "power" to cardPowerSaverMode,
                     "pip" to cardPipKeepAlive,
                     "rows" to cardConsoleRows,
                     "easter" to sectionEasterEgg
@@ -4434,8 +4479,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val orderedViews = mutableListOf<View>(layoutFirstLaunchBox)
                 for (key in orderList) {
                     sectionMap[key]?.let { if (it !in orderedViews) orderedViews.add(it) }
+                    if (key == "perf" && "power" !in orderList && cardPowerSaverMode !in orderedViews) {
+                        orderedViews.add(cardPowerSaverMode)
+                    }
                 }
-                listOf("bookmarks", "tiles", "perf", "pip", "rows").forEach { key ->
+                listOf("bookmarks", "tiles", "perf", "power", "pip", "rows").forEach { key ->
                     sectionMap[key]?.let { if (it !in orderedViews) orderedViews.add(it) }
                 }
                 if (tvConsoleFooterHint !in orderedViews) orderedViews.add(tvConsoleFooterHint)
@@ -4670,6 +4718,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
             tvPerfModeStatus.setTextColor(if (perfOn) palette.accent else palette.textSecondary)
 
+            val powerOn = isPowerSaverEnabledCached
+            cardPowerSaverMode.background = palette.roundedCard(
+                fillColor = if (powerOn) palette.surfaceTileActive else palette.surfaceTile,
+                strokeColor = if (powerOn) palette.borderActive else palette.borderSubtle,
+                strokePx = cardStrokePx,
+                radiusPx = dpF(14),
+                density = density
+            )
+            ivPowerSaver.setColorFilter(if (powerOn) palette.accent else palette.textSecondary)
+            tvPowerSaverTitle.setTextColor(palette.textPrimary)
+            tvPowerSaverSubtitle.text = if (powerOn) {
+                "省电生效 · 60Hz与低功耗后台 · 不调亮度"
+            } else {
+                "锁定60Hz · 降功耗去动画 · 不调屏幕亮度"
+            }
+            tvPowerSaverSubtitle.setTextColor(palette.textSecondary)
+            dotPowerSaver.background = palette.indicatorDot(if (powerOn) palette.statusOn else palette.statusOff)
+            tvPowerSaverStatus.text = if (powerOn) "已开启" else "已关闭"
+            tvPowerSaverStatus.setTextColor(if (powerOn) palette.accent else palette.textSecondary)
+
             val pipSupported = canUsePip()
             val pipOn = pipSupported && isPipKeepAliveEnabledCached
             cardPipKeepAlive.background = palette.roundedCard(
@@ -4802,26 +4870,57 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         cardPerformanceMode.setOnClickListener {
             val next = !prefs.getBoolean(KEY_PERFORMANCE_MODE, false)
             val editor = prefs.edit().putBoolean(KEY_PERFORMANCE_MODE, next)
-            var pipLinkedNote = ""
+            var extraNote = ""
             if (next) {
+                if (isPowerSaverEnabledCached) {
+                    isPowerSaverEnabledCached = false
+                    editor.putBoolean(KEY_POWER_SAVER_MODE, false)
+                    KeepAliveService.setPowerSaver(false)
+                    extraNote += " · 已退出省电"
+                }
                 if (canUsePip() && !prefs.getBoolean(KEY_PIP_USER_OPT_OUT, false)) {
                     editor.putBoolean(KEY_PIP_KEEP_ALIVE, true)
                     editor.putBoolean(KEY_PIP_AUTO_BY_PERF, true)
                     isPipKeepAliveEnabledCached = true
-                    KeepAliveService.start(this)
-                    pipLinkedNote = " · 已联动小窗保活"
+                    KeepAliveService.start(this, powerSaver = false)
+                    extraNote += " · 已联动小窗保活"
                 }
             } else if (prefs.getBoolean(KEY_PIP_AUTO_BY_PERF, false)) {
                 editor.putBoolean(KEY_PIP_KEEP_ALIVE, false)
                 editor.putBoolean(KEY_PIP_AUTO_BY_PERF, false)
                 isPipKeepAliveEnabledCached = false
             }
+            isPerfModeEnabledCached = next
             editor.apply()
-            applyPerformanceMode(next, injectWeb = true)
+            applyPowerModeState(injectWeb = true)
             updatePictureInPictureParams()
             renderConsoleUiState()
             val baseMsg = getString(if (next) R.string.perf_mode_enabled else R.string.perf_mode_disabled)
-            Toast.makeText(this, "$baseMsg$pipLinkedNote", Toast.LENGTH_SHORT).show()
+            Toast.makeText(this, "$baseMsg$extraNote", Toast.LENGTH_SHORT).show()
+        }
+
+        cardPowerSaverMode.setOnClickListener {
+            val next = !prefs.getBoolean(KEY_POWER_SAVER_MODE, false)
+            val editor = prefs.edit().putBoolean(KEY_POWER_SAVER_MODE, next)
+            var extraNote = ""
+            if (next && isPerfModeEnabledCached) {
+                isPerfModeEnabledCached = false
+                editor.putBoolean(KEY_PERFORMANCE_MODE, false)
+                if (prefs.getBoolean(KEY_PIP_AUTO_BY_PERF, false)) {
+                    editor.putBoolean(KEY_PIP_KEEP_ALIVE, false)
+                    editor.putBoolean(KEY_PIP_AUTO_BY_PERF, false)
+                    isPipKeepAliveEnabledCached = false
+                }
+                extraNote = " · 已退出性能模式"
+            }
+            isPowerSaverEnabledCached = next
+            editor.apply()
+            KeepAliveService.setPowerSaver(next)
+            applyPowerModeState(injectWeb = true)
+            updatePictureInPictureParams()
+            renderConsoleUiState()
+            val baseMsg = getString(if (next) R.string.power_saver_enabled else R.string.power_saver_disabled)
+            Toast.makeText(this, "$baseMsg$extraNote", Toast.LENGTH_SHORT).show()
         }
 
         cardPipKeepAlive.setOnClickListener {
@@ -4837,7 +4936,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 .apply()
             isPipKeepAliveEnabledCached = next
             if (next) {
-                KeepAliveService.start(this)
+                KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
             } else if (!prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)) {
                 KeepAliveService.stop(this)
             }
@@ -5458,6 +5557,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             textSize = 14f
             setPadding(0, dp(8), 0, 0)
         }
+        val tvVolumeComboHint = TextView(themedCtx).apply {
+            text = "若部分机型系统占用双键（如无障碍快捷键），请改用其他方式"
+            textSize = 11.5f
+            alpha = 0.7f
+            setPadding(dp(4), dp(2), dp(4), dp(2))
+        }
 
         var reverting = false
         fun rejectIfNoneLeft(sv: SwitchCompat, checked: Boolean): Boolean {
@@ -5522,6 +5627,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         container.addView(rowShakeSens)
         container.addView(swTriple)
         container.addView(swVolumeCombo)
+        container.addView(tvVolumeComboHint)
 
         val dlg = newThemedAlertDialogBuilder()
             .setTitle("呼出方式设置（至少保留一项）")
@@ -6553,8 +6659,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     return
                 }
                 val elapsed = SystemClock.elapsedRealtime() - bgWatchdogStartMs
-                // 空闲状态下 5 分钟内 3s 巡检，5~60 分钟降频至 10s，超过 60 分钟停止省电；生成中持续 1.5s 跟进
-                if (!isGeneratingInWeb && elapsed > 3_600_000L) {
+                // 省电模式降频巡检减少唤醒；标准/性能模式保持高频及时提醒
+                val maxIdleMs = if (isPowerSaverEnabledCached) 1_200_000L else 3_600_000L
+                if (!isGeneratingInWeb && elapsed > maxIdleMs) {
                     stopBgWatchdog()
                     return
                 }
@@ -6566,10 +6673,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     )
                 } catch (_: Exception) {
                 }
-                val nextDelay = when {
-                    isGeneratingInWeb -> 1500L
-                    elapsed <= 300_000L -> 3000L
-                    else -> 10_000L
+                val nextDelay = if (isPowerSaverEnabledCached) {
+                    when {
+                        isGeneratingInWeb -> 3000L
+                        elapsed <= 180_000L -> 8000L
+                        else -> 20_000L
+                    }
+                } else {
+                    when {
+                        isGeneratingInWeb -> 1500L
+                        elapsed <= 300_000L -> 3000L
+                        else -> 10_000L
+                    }
                 }
                 mainHandler.postDelayed(this, nextDelay)
             }
@@ -6584,19 +6699,18 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     }
 
     /**
-     * 性能模式（原生层 + WebView 渲染加速层）：
-     * - 解锁屏幕当前分辨率下的最高刷新率（90/120/144Hz）；
-     * - 开启 WebView 离屏图块预光栅化、禁用过卷拉伸重绘与浮标软件阴影开销；
-     * - 注入轻量 CSS 去除高耗 GPU 的 backdrop-filter 模糊，并对离屏历史消息启用 content-visibility 隔离，显著降低长对话卡顿。
+     * 统一应用性能模式 / 省电模式（两者互斥，省电模式绝不修改屏幕亮度）：
+     * - 性能模式：解锁最高刷新率、去模糊、禁用过卷重绘、异步懒加载旧消息图片；
+     * - 省电模式：锁定 60Hz、去模糊与旧消息/背景动画、释放高功耗低延迟 Wi-Fi 锁、降频后台巡检（不调亮度）。
      */
-    private fun applyPerformanceMode(enabled: Boolean, injectWeb: Boolean) {
-        isPerfModeEnabledCached = enabled
-        applyDisplayRefreshRate(enabled)
+    private fun applyPowerModeState(injectWeb: Boolean) {
+        applyDisplayRefreshRate()
+        KeepAliveService.setPowerSaver(isPowerSaverEnabledCached)
         if (!mainWebViewDestroyed) {
             try {
-                // 保持 offscreenPreRaster = false：流式输出与快速滑动时强行预光栅化屏外图块反而加剧 GPU 掉帧
+                // 保持 offscreenPreRaster = false：流式输出与快速滑动时强行预光栅化屏外图块反而加剧 GPU 掉帧与耗电
                 webView.settings.offscreenPreRaster = false
-                webView.overScrollMode = if (enabled) {
+                webView.overScrollMode = if (isPerfModeEnabledCached || isPowerSaverEnabledCached) {
                     View.OVER_SCROLL_NEVER
                 } else {
                     View.OVER_SCROLL_IF_CONTENT_SCROLLS
@@ -6610,14 +6724,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         tvTimeIndicator.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
 
         if (injectWeb && !mainWebViewDestroyed) {
-            injectPerformanceModeScript(enabled)
+            injectPerformanceModeScript(isPerfModeEnabledCached)
+            injectPowerSaverModeScript(isPowerSaverEnabledCached)
         }
     }
 
-    private fun applyDisplayRefreshRate(highRefresh: Boolean) {
+    private fun applyDisplayRefreshRate() {
         try {
             val attrs = window.attributes
-            if (!highRefresh) {
+            if (!isPerfModeEnabledCached && !isPowerSaverEnabledCached) {
                 if (attrs.preferredDisplayModeId != 0) {
                     attrs.preferredDisplayModeId = 0
                     window.attributes = attrs
@@ -6631,16 +6746,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 windowManager.defaultDisplay
             } ?: return
             val curMode = display.mode
-            val bestMode = display.supportedModes
-                .filter {
-                    it.physicalWidth == curMode.physicalWidth &&
-                        it.physicalHeight == curMode.physicalHeight
-                }
-                .maxByOrNull { it.refreshRate }
-                ?: display.supportedModes.maxByOrNull { it.refreshRate }
-                ?: return
-            if (attrs.preferredDisplayModeId != bestMode.modeId) {
-                attrs.preferredDisplayModeId = bestMode.modeId
+            val sameResModes = display.supportedModes.filter {
+                it.physicalWidth == curMode.physicalWidth &&
+                    it.physicalHeight == curMode.physicalHeight
+            }
+            val candidates = if (sameResModes.isNotEmpty()) sameResModes else display.supportedModes.toList()
+            val targetMode = if (isPerfModeEnabledCached) {
+                candidates.maxByOrNull { it.refreshRate }
+            } else {
+                // 省电模式：优先锁定 60Hz（过滤掉 24/30Hz 视频档位）
+                candidates.filter { it.refreshRate >= 59f }.minByOrNull { it.refreshRate }
+                    ?: candidates.minByOrNull { it.refreshRate }
+            } ?: return
+            if (attrs.preferredDisplayModeId != targetMode.modeId) {
+                attrs.preferredDisplayModeId = targetMode.modeId
                 window.attributes = attrs
             }
         } catch (_: Exception) {
@@ -6758,7 +6877,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 startBgWatchdog()
             }
             if (isPipKeepAliveEnabledCached || prefs.getBoolean(KEY_KEEP_BG_ALIVE, true)) {
-                KeepAliveService.start(this)
+                KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
             }
         } else {
             pipStatusOverlay.visibility = View.GONE
@@ -6772,7 +6891,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 if (savedProgressVisibleBeforePip) View.VISIBLE else View.GONE
             overlayContainer.visibility =
                 if (savedOverlayVisibleBeforePip && overlayWebView != null) View.VISIBLE else View.GONE
-            applyDisplayRefreshRate(isPerfModeEnabledCached)
+            applyDisplayRefreshRate()
             if (isActivityResumed && !isFinishing && !isDestroyed) {
                 hideSystemBars()
             }
@@ -7694,13 +7813,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                         el.id = id;
                         (document.head || document.documentElement).appendChild(el);
                     }
+                    var psEl = document.getElementById('__st_power_saver_style');
+                    if (psEl && psEl.parentNode) psEl.parentNode.removeChild(psEl);
+                    window.__stPowerSaverActive = false;
                     el.textContent = $quotedCss;
                     window.__stPerfModeActive = true;
                     if (!window.__stOptimizePerfImages) {
                         window.__stOptimizePerfImages = function() {
                             try {
                                 var msgs = document.querySelectorAll('#chat > .mes');
-                                var cutoff = Math.max(0, msgs.length - 4);
+                                var keep = window.__stPowerSaverActive ? 2 : 4;
+                                var cutoff = Math.max(0, msgs.length - keep);
                                 for (var i = 0; i < msgs.length; i++) {
                                     var imgs = msgs[i].getElementsByTagName('img');
                                     var isOld = i < cutoff;
@@ -7733,9 +7856,84 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
     }
 
+    private fun injectPowerSaverModeScript(enabled: Boolean) {
+        val css = """
+            #top-bar, #send_form, #form_sheld, .drawer-content, .popup, .mes, .mes_block, #left-nav-panel, #right-nav-panel {
+                backdrop-filter: none !important;
+                -webkit-backdrop-filter: none !important;
+            }
+            #chat {
+                overscroll-behavior-y: contain !important;
+            }
+            #chat > .mes {
+                box-shadow: none !important;
+                text-shadow: none !important;
+            }
+            #chat > .mes:not(:nth-last-child(-n+3)) * {
+                animation: none !important;
+                transition: none !important;
+            }
+            #bg1, #bg_custom, #movingDivs, .mes_avatar {
+                animation-play-state: paused !important;
+            }
+        """.trimIndent()
+        val js = if (enabled) {
+            val quotedCss = JSONObject.quote(css)
+            """
+                (function() {
+                    var perfEl = document.getElementById('__st_perf_mode_style');
+                    if (perfEl && perfEl.parentNode) perfEl.parentNode.removeChild(perfEl);
+                    window.__stPerfModeActive = false;
+                    var id = '__st_power_saver_style';
+                    var el = document.getElementById(id);
+                    if (!el) {
+                        el = document.createElement('style');
+                        el.id = id;
+                        (document.head || document.documentElement).appendChild(el);
+                    }
+                    el.textContent = $quotedCss;
+                    window.__stPowerSaverActive = true;
+                    if (!window.__stOptimizePerfImages) {
+                        window.__stOptimizePerfImages = function() {
+                            try {
+                                var msgs = document.querySelectorAll('#chat > .mes');
+                                var keep = window.__stPowerSaverActive ? 2 : 4;
+                                var cutoff = Math.max(0, msgs.length - keep);
+                                for (var i = 0; i < msgs.length; i++) {
+                                    var imgs = msgs[i].getElementsByTagName('img');
+                                    var isOld = i < cutoff;
+                                    for (var j = 0; j < imgs.length; j++) {
+                                        var img = imgs[j];
+                                        if (img.decoding !== 'async') img.decoding = 'async';
+                                        if (isOld && img.getAttribute('loading') !== 'lazy') {
+                                            img.setAttribute('loading', 'lazy');
+                                        }
+                                    }
+                                }
+                            } catch (e) {}
+                        };
+                    }
+                    window.__stOptimizePerfImages();
+                })();
+            """.trimIndent()
+        } else {
+            """
+                (function() {
+                    window.__stPowerSaverActive = false;
+                    var el = document.getElementById('__st_power_saver_style');
+                    if (el && el.parentNode) el.parentNode.removeChild(el);
+                })();
+            """.trimIndent()
+        }
+        try {
+            webView.evaluateJavascript(js, null)
+        } catch (_: Exception) {
+        }
+    }
+
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        applyDisplayRefreshRate(isPerfModeEnabledCached)
+        applyDisplayRefreshRate()
     }
 
     private fun resolveChannelIdForMode(mode: Int, vibrate: Boolean): String {
@@ -8489,9 +8687,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isGeneratingInWeb = false
         cancelBackgroundReplyNotification()
         if (prefs.getBoolean(KEY_KEEP_BG_ALIVE, true) || isPipKeepAliveEnabledCached) {
-            KeepAliveService.start(this)
+            KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
         }
-        applyDisplayRefreshRate(isPerfModeEnabledCached)
+        applyDisplayRefreshRate()
         updatePictureInPictureParams()
         if (!mainWebViewDestroyed) {
             webView.resumeTimers()

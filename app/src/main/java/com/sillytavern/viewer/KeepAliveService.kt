@@ -32,9 +32,26 @@ class KeepAliveService : Service() {
         private const val CHANNEL_ID = "st_keep_alive"
         private const val NOTIFICATION_ID = 1001
         private const val WAKE_LOCK_TAG = "SillyTavernViewer::KeepAlive"
+        private const val EXTRA_POWER_SAVER = "power_saver"
 
-        fun start(context: Context) {
-            val intent = Intent(context, KeepAliveService::class.java)
+        @Volatile
+        private var powerSaverCached: Boolean = false
+        private var activeInstance: KeepAliveService? = null
+
+        fun setPowerSaver(enabled: Boolean) {
+            powerSaverCached = enabled
+            activeInstance?.syncWifiLock()
+        }
+
+        fun start(context: Context, powerSaver: Boolean? = null) {
+            if (powerSaver != null) {
+                powerSaverCached = powerSaver
+            }
+            val intent = Intent(context, KeepAliveService::class.java).apply {
+                if (powerSaver != null) {
+                    putExtra(EXTRA_POWER_SAVER, powerSaver)
+                }
+            }
             try {
                 if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
                     context.startForegroundService(intent)
@@ -59,10 +76,17 @@ class KeepAliveService : Service() {
 
     override fun onCreate() {
         super.onCreate()
+        activeInstance = this
         createNotificationChannel()
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        powerSaverCached = if (intent != null && intent.hasExtra(EXTRA_POWER_SAVER)) {
+            intent.getBooleanExtra(EXTRA_POWER_SAVER, false)
+        } else {
+            getSharedPreferences("silly_tavern_prefs", Context.MODE_PRIVATE)
+                .getBoolean("power_saver_mode", false)
+        }
         val notification = buildNotification()
         val started = try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
@@ -95,6 +119,7 @@ class KeepAliveService : Service() {
         }
 
         acquireWakeLock()
+        syncWifiLock()
         return START_STICKY
     }
 
@@ -150,6 +175,17 @@ class KeepAliveService : Service() {
                 wakeLock = null
             }
         }
+    }
+
+    private fun syncWifiLock() {
+        if (powerSaverCached) {
+            try {
+                wifiLock?.let { if (it.isHeld) it.release() }
+            } catch (_: Exception) {
+            }
+            wifiLock = null
+            return
+        }
         if (wifiLock?.isHeld != true) {
             try {
                 val wifiManager = applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
@@ -172,6 +208,9 @@ class KeepAliveService : Service() {
     }
 
     override fun onDestroy() {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
         try {
             wakeLock?.let { if (it.isHeld) it.release() }
         } catch (_: Exception) {
