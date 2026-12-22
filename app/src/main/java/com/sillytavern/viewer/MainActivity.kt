@@ -9,6 +9,7 @@ import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.PictureInPictureParams
+import android.animation.ValueAnimator
 import android.content.BroadcastReceiver
 import android.content.ClipboardManager
 import android.content.ContentValues
@@ -111,6 +112,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
 import java.io.FileOutputStream
+import java.lang.ref.WeakReference
 import java.net.HttpURLConnection
 import java.net.URL
 import java.text.SimpleDateFormat
@@ -144,6 +146,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_PIP_KEEP_ALIVE = "pip_keep_alive"
         private const val KEY_PIP_AUTO_BY_PERF = "pip_auto_by_perf"
         private const val KEY_PIP_USER_OPT_OUT = "pip_user_opt_out"
+
+        // 可调节护眼模式（零开销纯色滤镜，不修改系统屏幕亮度）
+        private const val KEY_EYE_CARE_ENABLED = "eye_care_enabled"
+        private const val KEY_EYE_CARE_TONE = "eye_care_tone"
+        private const val KEY_EYE_CARE_INTENSITY = "eye_care_intensity"
+        private const val EYE_CARE_DEFAULT_INTENSITY = 35
+        private const val EYE_CARE_OVERLAY_TAG = "st_eye_care_overlay"
 
         // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）与外观风格
         private const val KEY_THEME_MODE = "ui_theme_mode"
@@ -351,6 +360,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isPerfModeEnabledCached = false
     private var isPowerSaverEnabledCached = false
     private var isPipKeepAliveEnabledCached = false
+    private var isEyeCareEnabledCached = false
+    private var eyeCareToneCached = ModeFxConstants.EYE_TONE_AMBER
+    private var eyeCareIntensityCached = EYE_CARE_DEFAULT_INTENSITY
+
+    // 原生模式特效与多窗口护眼滤镜跟踪（均完全点击穿透，不占 WebView 主线程）
+    private val eyeCareOverlays = mutableListOf<WeakReference<View>>()
+    private var activeConsoleAmbientFx: ConsoleAmbientFxView? = null
+    private var activeConsoleGauge: ConsoleGaugeView? = null
+    private var activeModeBurstView: ModeBurstOverlayView? = null
+    private var gearPulseAnimator: ValueAnimator? = null
 
     // 音量键呼出/关闭菜单状态（同按 + 连点两下音量上/下键）
     private var isVolUpDown = false
@@ -605,6 +624,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         KeepAliveService.setPowerSaver(isPowerSaverEnabledCached)
         isPipKeepAliveEnabledCached = canUsePip() && prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
+        isEyeCareEnabledCached = prefs.getBoolean(KEY_EYE_CARE_ENABLED, false)
+        eyeCareToneCached = prefs.getInt(KEY_EYE_CARE_TONE, ModeFxConstants.EYE_TONE_AMBER)
+        eyeCareIntensityCached = prefs.getInt(KEY_EYE_CARE_INTENSITY, EYE_CARE_DEFAULT_INTENSITY).coerceIn(0, 100)
+        attachEyeCareOverlay(window)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
         webView = findViewById(R.id.webView)
@@ -690,24 +713,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 6. 拦截系统返回键与全面屏左右侧滑手势：2 秒内连续触发两次才退出
         setupBackPressInterceptor()
 
-        // 7. 检查是否通过 stviewer:// 协议带地址拉起，否则加载本地保存的酒馆地址/书签
-        val deepLinkUrlHandled = if (savedInstanceState == null) {
-            handleIncomingDeepLink(intent, isFromCreate = true)
+        // 7. 加载本地保存的酒馆地址/书签
+        val initialBookmarks = TavernBookmarkStore.loadBookmarks(prefs)
+        val activeBookmark = TavernBookmarkStore.getActiveBookmark(prefs, initialBookmarks)
+        val effectiveInitialUrl = savedUrl.ifEmpty { activeBookmark?.url.orEmpty() }
+        if (effectiveInitialUrl.isEmpty()) {
+            showSettingsDialog(isFirstLaunch = true)
         } else {
-            false
-        }
-        if (!deepLinkUrlHandled) {
-            val initialBookmarks = TavernBookmarkStore.loadBookmarks(prefs)
-            val activeBookmark = TavernBookmarkStore.getActiveBookmark(prefs, initialBookmarks)
-            val effectiveInitialUrl = savedUrl.ifEmpty { activeBookmark?.url.orEmpty() }
-            if (effectiveInitialUrl.isEmpty()) {
-                showSettingsDialog(isFirstLaunch = true)
-            } else {
-                if (savedUrl.isEmpty()) {
-                    prefs.edit().putString(KEY_SERVER_URL, effectiveInitialUrl).apply()
-                }
-                loadTavernUrl(effectiveInitialUrl)
+            if (savedUrl.isEmpty()) {
+                prefs.edit().putString(KEY_SERVER_URL, effectiveInitialUrl).apply()
             }
+            loadTavernUrl(effectiveInitialUrl)
         }
 
         // 8. 启动后自动检查 GitHub 是否有新版本发布（可通过设置中的“启动时自动检查更新”开关控制）
@@ -876,6 +892,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 统一整理 AlertDialog 底部按钮，防止窄屏/大字号手机上按钮文字折成两行或上下错位
      */
     private fun styleDialogButtonsToPreventMisalignment(dialog: AlertDialog) {
+        attachEyeCareOverlay(dialog.window)
         val ids = intArrayOf(
             AlertDialog.BUTTON_POSITIVE,
             AlertDialog.BUTTON_NEGATIVE,
@@ -3974,91 +3991,152 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun dpF(value: Int): Float =
         value * resources.displayMetrics.density
 
-    override fun onNewIntent(intent: Intent) {
-        super.onNewIntent(intent)
-        setIntent(intent)
-        handleIncomingDeepLink(intent, isFromCreate = false)
-    }
-
-    private fun isLocalOrPrivateHost(rawHost: String): Boolean {
-        val host = rawHost.trim().lowercase(Locale.ROOT).trim('[', ']')
-        if (host == "localhost" || host == "::1" || host.endsWith(".local")) return true
-        val parts = host.split('.')
-        if (parts.size == 4) {
-            val nums = parts.map { it.toIntOrNull() ?: return false }
-            if (nums.all { it in 0..255 }) {
-                val a = nums[0]
-                val b = nums[1]
-                if (a == 127 || a == 10) return true
-                if (a == 192 && b == 168) return true
-                if (a == 172 && b in 16..31) return true
-            }
-        }
-        return false
+    private fun getCurrentModeFxKind(): Int = when {
+        isPerfModeEnabledCached -> ModeFxConstants.MODE_PERF_RED
+        isPowerSaverEnabledCached -> ModeFxConstants.MODE_ECO_GREEN
+        else -> ModeFxConstants.MODE_NONE
     }
 
     /**
-     * 解析并处理 stviewer://open?url=http://127.0.0.1:8000(&label=...) 外部拉起请求。
-     * 安全限制：仅放行 http/https 且含合法 host 的地址；已保存书签或本机/局域网地址直接切换加载，
-     * 未知外网地址弹出确认框防止被恶意链接劫持。
-     * 返回 true 表示已直接处理初始页面加载（onCreate 无需重复加载默认地址）。
+     * 将极轻量的纯色护眼滤镜层挂到目标 Window 的 decorView 顶层（完全点击穿透，无需悬浮窗权限）。
      */
-    private fun handleIncomingDeepLink(incoming: Intent?, isFromCreate: Boolean): Boolean {
-        if (incoming?.action != Intent.ACTION_VIEW) return false
-        val data = incoming.data ?: return false
-        if (!data.scheme.equals("stviewer", ignoreCase = true)) return false
-        val host = data.host?.trim().orEmpty()
-        if (host.isNotEmpty() && !host.equals("open", ignoreCase = true)) return false
-
-        val rawUrl = data.getQueryParameter("url")?.trim().orEmpty()
-        if (rawUrl.isEmpty()) return false
-
-        val parsed = runCatching { Uri.parse(rawUrl) }.getOrNull() ?: return false
-        val targetScheme = parsed.scheme?.lowercase(Locale.ROOT).orEmpty()
-        val targetHost = parsed.host?.trim().orEmpty()
-        if ((targetScheme != "http" && targetScheme != "https") || targetHost.isEmpty()) {
-            return false
-        }
-
-        val rawLabel = data.getQueryParameter("label")?.trim().orEmpty()
-        val bookmarks = TavernBookmarkStore.loadBookmarks(prefs)
-        val normalizedKey = rawUrl.trimEnd('/')
-        val existing = bookmarks.firstOrNull {
-            it.url.trim().trimEnd('/').equals(normalizedKey, ignoreCase = true)
-        }
-
-        fun activateAndLoad(saveBookmark: Boolean) {
-            if (existing != null) {
-                TavernBookmarkStore.setActiveBookmark(prefs, existing)
-            } else if (saveBookmark) {
-                TavernBookmarkStore.ensureBookmarkForUrl(prefs, rawLabel, rawUrl)
+    private fun attachEyeCareOverlay(targetWindow: Window?) {
+        val decor = targetWindow?.decorView as? ViewGroup ?: return
+        var overlay = decor.findViewWithTag<View>(EYE_CARE_OVERLAY_TAG)
+        if (overlay == null) {
+            overlay = View(this).apply {
+                tag = EYE_CARE_OVERLAY_TAG
+                isClickable = false
+                isFocusable = false
+                isFocusableInTouchMode = false
+                importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
             }
-            if (!isFromCreate) {
-                activeSubConsoleDialog?.dismiss()
-                settingsDialog?.dismiss()
+            decor.addView(
+                overlay,
+                ViewGroup.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.MATCH_PARENT
+                )
+            )
+            eyeCareOverlays.add(WeakReference(overlay))
+        } else {
+            overlay.bringToFront()
+        }
+        val tintColor = ModeFxConstants.computeEyeCareColor(
+            isEyeCareEnabledCached,
+            eyeCareToneCached,
+            eyeCareIntensityCached
+        )
+        overlay.setBackgroundColor(tintColor)
+        overlay.visibility = if (tintColor == Color.TRANSPARENT) View.GONE else View.VISIBLE
+    }
+
+    private fun updateAllEyeCareOverlays() {
+        val tintColor = ModeFxConstants.computeEyeCareColor(
+            isEyeCareEnabledCached,
+            eyeCareToneCached,
+            eyeCareIntensityCached
+        )
+        val vis = if (tintColor == Color.TRANSPARENT) View.GONE else View.VISIBLE
+        val it = eyeCareOverlays.iterator()
+        while (it.hasNext()) {
+            val view = it.next().get()
+            if (view == null || !view.isAttachedToWindow) {
+                if (view == null) it.remove()
+                continue
             }
-            loadTavernUrl(rawUrl)
+            view.setBackgroundColor(tintColor)
+            view.visibility = vis
         }
+        // 确保主窗口与当前控制台弹窗的护眼层始终同步
+        attachEyeCareOverlay(window)
+        settingsDialog?.window?.let { attachEyeCareOverlay(it) }
+        activeSubConsoleDialog?.window?.let { attachEyeCareOverlay(it) }
+    }
 
-        if (existing != null || isLocalOrPrivateHost(targetHost)) {
-            activateAndLoad(saveBookmark = existing == null)
-            return true
-        }
+    /**
+     * 在当前最顶层可见窗口（优先控制台弹窗 window，其次 Activity decorView）播放一次性切换爆发特效。
+     * 始终放在护眼滤镜层之下，这样开启护眼模式时红/绿爆发光也会被柔和护眼色温包裹。
+     */
+    private fun playModeBurst(mode: Int) {
+        if (mode == ModeFxConstants.MODE_NONE || isFinishing || isDestroyed) return
+        activeModeBurstView?.cancel()
+        activeModeBurstView = null
 
-        // 未知外网地址：弹窗确认后再打开，避免恶意网页通过 stviewer:// 静默覆盖默认酒馆
-        mainHandler.post {
-            if (isFinishing || isDestroyed) return@post
-            val dlg = newThemedAlertDialogBuilder()
-                .setTitle("打开外部链接？")
-                .setMessage("检测到来自外部的酒馆地址：\n$rawUrl\n\n是否切换到该地址并保存为书签？")
-                .setPositiveButton("打开并保存") { _, _ -> activateAndLoad(saveBookmark = true) }
-                .setNeutralButton("仅本次打开") { _, _ -> activateAndLoad(saveBookmark = false) }
-                .setNegativeButton("取消", null)
-                .create()
-            dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
-            dlg.show()
+        val targetDecor = (settingsDialog?.takeIf { it.isShowing }?.window?.decorView as? ViewGroup)
+            ?: (window.decorView as? ViewGroup)
+            ?: return
+        val burst = ModeBurstOverlayView(
+            context = this,
+            mode = mode,
+            isLightMode = !isEffectiveDarkMode()
+        ) {
+            activeModeBurstView = null
         }
-        return false
+        val lp = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT
+        )
+        val eyeView = targetDecor.findViewWithTag<View>(EYE_CARE_OVERLAY_TAG)
+        if (eyeView != null) {
+            val idx = targetDecor.indexOfChild(eyeView)
+            if (idx >= 0) targetDecor.addView(burst, idx, lp) else targetDecor.addView(burst, lp)
+        } else {
+            targetDecor.addView(burst, lp)
+        }
+        activeModeBurstView = burst
+        burst.startBurst()
+    }
+
+    private fun stopGearPulse() {
+        gearPulseAnimator?.let {
+            it.removeAllListeners()
+            it.cancel()
+        }
+        gearPulseAnimator = null
+    }
+
+    private fun updateGearModeVisual() {
+        if (!::btnQuickSettings.isInitialized) return
+        val mode = getCurrentModeFxKind()
+        if (mode == ModeFxConstants.MODE_PERF_RED) {
+            btnQuickSettings.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(102, 42, 8, 12))
+                setStroke(dp(1).coerceAtLeast(2), Color.argb(205, 255, 84, 112))
+            }
+            btnQuickSettings.setTextColor(Color.argb(245, 255, 214, 220))
+            if (isGeneratingInWeb && isActivityResumed) {
+                if (gearPulseAnimator == null) {
+                    gearPulseAnimator = ValueAnimator.ofFloat(0.46f, 0.90f).apply {
+                        duration = 950L
+                        repeatMode = ValueAnimator.REVERSE
+                        repeatCount = ValueAnimator.INFINITE
+                        addUpdateListener { va ->
+                            btnQuickSettings.alpha = va.animatedValue as Float
+                        }
+                        start()
+                    }
+                }
+            } else {
+                stopGearPulse()
+                btnQuickSettings.alpha = 0.56f
+            }
+        } else if (mode == ModeFxConstants.MODE_ECO_GREEN) {
+            stopGearPulse()
+            btnQuickSettings.background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.argb(92, 6, 38, 28))
+                setStroke(dp(1).coerceAtLeast(2), Color.argb(175, 110, 231, 183))
+            }
+            btnQuickSettings.setTextColor(Color.argb(235, 209, 250, 229))
+            btnQuickSettings.alpha = 0.40f
+        } else {
+            stopGearPulse()
+            btnQuickSettings.setBackgroundResource(R.drawable.bg_floating_gear)
+            btnQuickSettings.setTextColor(Color.argb(224, 255, 255, 255))
+            btnQuickSettings.alpha = 0.38f
+        }
     }
 
     private fun loadTavernUrl(rawUrl: String) {
@@ -4259,6 +4337,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val scrollSettingsBody = dialogView.findViewById<ScrollView>(R.id.scrollSettingsBody)
         val tvConsoleTitle = dialogView.findViewById<TextView>(R.id.tvConsoleTitle)
         val tvConsoleVerBadge = dialogView.findViewById<TextView>(R.id.tvConsoleVerBadge)
+        val viewConsoleGauge = dialogView.findViewById<ConsoleGaugeView>(R.id.viewConsoleGauge)
+        val viewConsoleAmbientFx = dialogView.findViewById<ConsoleAmbientFxView>(R.id.viewConsoleAmbientFx)
         val btnConsoleRefresh = dialogView.findViewById<FrameLayout>(R.id.btnConsoleRefresh)
         val ivConsoleRefresh = dialogView.findViewById<ImageView>(R.id.ivConsoleRefresh)
         val btnToggleTheme = dialogView.findViewById<FrameLayout>(R.id.btnToggleTheme)
@@ -4319,6 +4399,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val tvPowerSaverSubtitle = dialogView.findViewById<TextView>(R.id.tvPowerSaverSubtitle)
         val dotPowerSaver = dialogView.findViewById<View>(R.id.dotPowerSaver)
         val tvPowerSaverStatus = dialogView.findViewById<TextView>(R.id.tvPowerSaverStatus)
+
+        val cardEyeCareMode = dialogView.findViewById<LinearLayout>(R.id.cardEyeCareMode)
+        val layoutEyeCareHeader = dialogView.findViewById<LinearLayout>(R.id.layoutEyeCareHeader)
+        val ivEyeCare = dialogView.findViewById<ImageView>(R.id.ivEyeCare)
+        val tvEyeCareTitle = dialogView.findViewById<TextView>(R.id.tvEyeCareTitle)
+        val tvEyeCareSubtitle = dialogView.findViewById<TextView>(R.id.tvEyeCareSubtitle)
+        val dotEyeCare = dialogView.findViewById<View>(R.id.dotEyeCare)
+        val tvEyeCareStatus = dialogView.findViewById<TextView>(R.id.tvEyeCareStatus)
+        val layoutEyeCareControls = dialogView.findViewById<LinearLayout>(R.id.layoutEyeCareControls)
+        val chipEyeToneAmber = dialogView.findViewById<TextView>(R.id.chipEyeToneAmber)
+        val chipEyeTonePaper = dialogView.findViewById<TextView>(R.id.chipEyeTonePaper)
+        val chipEyeToneSage = dialogView.findViewById<TextView>(R.id.chipEyeToneSage)
+        val chipEyeToneNight = dialogView.findViewById<TextView>(R.id.chipEyeToneNight)
+        val tvEyeCareSliderLabel = dialogView.findViewById<TextView>(R.id.tvEyeCareSliderLabel)
+        val seekEyeCareIntensity = dialogView.findViewById<SeekBar>(R.id.seekEyeCareIntensity)
+        val tvEyeCarePercent = dialogView.findViewById<TextView>(R.id.tvEyeCarePercent)
 
         val cardPipKeepAlive = dialogView.findViewById<LinearLayout>(R.id.cardPipKeepAlive)
         val ivPipKeepAlive = dialogView.findViewById<ImageView>(R.id.ivPipKeepAlive)
@@ -4497,7 +4593,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.titleSizeSp?.let { tvConsoleTitle.setTextSize(TypedValue.COMPLEX_UNIT_SP, it) }
             cfg.tileTitleSizeSp?.let { sz ->
-                listOf(tvTileScreenOnTitle, tvTileBgAliveTitle, tvTileReplyNotifyTitle, tvTileBackNavTitle, tvPerfModeTitle, tvPowerSaverTitle, tvPipKeepAliveTitle).forEach {
+                listOf(tvTileScreenOnTitle, tvTileBgAliveTitle, tvTileReplyNotifyTitle, tvTileBackNavTitle, tvPerfModeTitle, tvPowerSaverTitle, tvEyeCareTitle, tvPipKeepAliveTitle).forEach {
                     it.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
                 }
             }
@@ -4509,7 +4605,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             cfg.summarySizeSp?.let { sz ->
                 listOf(
                     tvTileScreenOnStatus, tvTileBgAliveStatus, tvTileReplyNotifyStatus, tvTileBackNavStatus,
-                    tvPerfModeSubtitle, tvPerfModeStatus, tvPowerSaverSubtitle, tvPowerSaverStatus, tvPipKeepAliveSubtitle, tvPipKeepAliveStatus,
+                    tvPerfModeSubtitle, tvPerfModeStatus, tvPowerSaverSubtitle, tvPowerSaverStatus,
+                    tvEyeCareSubtitle, tvEyeCareStatus, tvPipKeepAliveSubtitle, tvPipKeepAliveStatus,
                     tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary, tvRowUpdateVersion
                 ).forEach {
                     it.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
@@ -4549,6 +4646,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 (sectionTilesGrid.layoutParams as? LinearLayout.LayoutParams)?.topMargin = sgPx
                 (cardPerformanceMode.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(4)).coerceAtLeast(dp(4))
                 (cardPowerSaverMode.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(6)).coerceAtLeast(dp(4))
+                (cardEyeCareMode.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(6)).coerceAtLeast(dp(4))
                 (cardPipKeepAlive.layoutParams as? LinearLayout.LayoutParams)?.topMargin = (sgPx - dp(6)).coerceAtLeast(dp(4))
                 (cardConsoleRows.layoutParams as? LinearLayout.LayoutParams)?.topMargin = sgPx
             }
@@ -4560,6 +4658,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 val vPad = (p - dp(2)).coerceAtLeast(dp(6))
                 cardPerformanceMode.setPadding(p, vPad, p, vPad)
                 cardPowerSaverMode.setPadding(p, vPad, p, vPad)
+                layoutEyeCareHeader.setPadding(p, vPad, p, vPad)
                 cardPipKeepAlive.setPadding(p, vPad, p, vPad)
             }
             cfg.rowMinHeightDp?.let { mhDp ->
@@ -4586,7 +4685,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.showStatusDots?.let { show ->
                 val vis = if (show) View.VISIBLE else View.GONE
-                listOf(dotTileScreenOn, dotTileBgAlive, dotTileReplyNotify, dotTileBackNav, dotPerfMode, dotPowerSaver, dotPipKeepAlive).forEach {
+                listOf(dotTileScreenOn, dotTileBgAlive, dotTileReplyNotify, dotTileBackNav, dotPerfMode, dotPowerSaver, dotEyeCare, dotPipKeepAlive).forEach {
                     it.visibility = vis
                 }
             }
@@ -4596,6 +4695,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             cfg.hiddenSections?.let { hidden ->
                 if ("perf" in hidden) cardPerformanceMode.visibility = View.GONE
                 if ("power" in hidden) cardPowerSaverMode.visibility = View.GONE
+                if ("eye" in hidden) cardEyeCareMode.visibility = View.GONE
                 if ("pip" in hidden) cardPipKeepAlive.visibility = View.GONE
                 if ("footer" in hidden) tvConsoleFooterHint.visibility = View.GONE
                 if ("easter" in hidden) {
@@ -4609,6 +4709,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     "tiles" to sectionTilesGrid,
                     "perf" to cardPerformanceMode,
                     "power" to cardPowerSaverMode,
+                    "eye" to cardEyeCareMode,
                     "pip" to cardPipKeepAlive,
                     "rows" to cardConsoleRows,
                     "easter" to sectionEasterEgg
@@ -4619,8 +4720,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     if (key == "perf" && "power" !in orderList && cardPowerSaverMode !in orderedViews) {
                         orderedViews.add(cardPowerSaverMode)
                     }
+                    if (key == "power" && "eye" !in orderList && cardEyeCareMode !in orderedViews) {
+                        orderedViews.add(cardEyeCareMode)
+                    }
                 }
-                listOf("bookmarks", "tiles", "perf", "power", "pip", "rows").forEach { key ->
+                listOf("bookmarks", "tiles", "perf", "power", "eye", "pip", "rows").forEach { key ->
                     sectionMap[key]?.let { if (it !in orderedViews) orderedViews.add(it) }
                 }
                 if (tvConsoleFooterHint !in orderedViews) orderedViews.add(tvConsoleFooterHint)
@@ -4836,44 +4940,121 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
 
             val perfOn = isPerfModeEnabledCached
-            cardPerformanceMode.background = palette.roundedCard(
-                fillColor = if (perfOn) palette.surfaceTileActive else palette.surfaceTile,
-                strokeColor = if (perfOn) palette.borderActive else palette.borderSubtle,
-                strokePx = cardStrokePx,
-                radiusPx = dpF(14),
-                density = density
-            )
-            ivPerfMode.setColorFilter(if (perfOn) palette.accent else palette.textSecondary)
-            tvPerfModeTitle.setTextColor(palette.textPrimary)
-            tvPerfModeSubtitle.text = if (perfOn) {
-                "性能全开 · 高刷与渲染加速生效中"
-            } else {
-                "高刷解锁 · 去模糊 · 长对话流畅加速"
-            }
-            tvPerfModeSubtitle.setTextColor(palette.textSecondary)
-            dotPerfMode.background = palette.indicatorDot(if (perfOn) palette.statusOn else palette.statusOff)
-            tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
-            tvPerfModeStatus.setTextColor(if (perfOn) palette.accent else palette.textSecondary)
-
             val powerOn = isPowerSaverEnabledCached
-            cardPowerSaverMode.background = palette.roundedCard(
-                fillColor = if (powerOn) palette.surfaceTileActive else palette.surfaceTile,
-                strokeColor = if (powerOn) palette.borderActive else palette.borderSubtle,
+            val fxMode = getCurrentModeFxKind()
+
+            // 控制台顶层外框与常驻氛围特效随模式联动（性能模式=赤红机甲，省电模式=静谧翠绿）
+            viewConsoleAmbientFx.setTopRadiusPx(dpF(20))
+            viewConsoleAmbientFx.setState(fxMode, palette.isDark)
+            viewConsoleGauge.setState(fxMode, palette.isDark)
+            activeConsoleAmbientFx = viewConsoleAmbientFx
+            activeConsoleGauge = viewConsoleGauge
+
+            val sheetBaseBg = palette.topSheetBackground(
+                topRadiusPx = dpF(20),
+                strokePx = cardStrokePx,
+                density = density
+            )
+            layoutSettingsRoot.background = sheetBaseBg
+
+            val perfAccentColor = if (palette.isDark) ModeFxConstants.RED_CORE else ModeFxConstants.RED_LIGHT_INK
+            val perfCardFill = if (palette.isDark) Color.argb(46, 239, 68, 68) else Color.argb(24, 220, 38, 38)
+            val perfCardStroke = Color.argb(if (palette.isDark) 210 else 185, 239, 68, 68)
+            cardPerformanceMode.background = palette.roundedCard(
+                fillColor = if (perfOn) perfCardFill else palette.surfaceTile,
+                strokeColor = if (perfOn) perfCardStroke else palette.borderSubtle,
                 strokePx = cardStrokePx,
                 radiusPx = dpF(14),
                 density = density
             )
-            ivPowerSaver.setColorFilter(if (powerOn) palette.accent else palette.textSecondary)
-            tvPowerSaverTitle.setTextColor(palette.textPrimary)
-            tvPowerSaverSubtitle.text = if (powerOn) {
-                "省电生效 · 60Hz与低功耗后台"
+            ivPerfMode.setColorFilter(if (perfOn) perfAccentColor else palette.textSecondary)
+            tvPerfModeTitle.setTextColor(if (perfOn) perfAccentColor else palette.textPrimary)
+            tvPerfModeSubtitle.text = if (perfOn) {
+                "OVERDRIVE · 高刷加速与赤红特效已激活"
             } else {
-                "锁定60Hz · 降功耗去动画"
+                "高刷解锁 · 去模糊 · 长按预览赤红特效"
             }
-            tvPowerSaverSubtitle.setTextColor(palette.textSecondary)
-            dotPowerSaver.background = palette.indicatorDot(if (powerOn) palette.statusOn else palette.statusOff)
+            tvPerfModeSubtitle.setTextColor(if (perfOn && palette.isDark) Color.argb(230, 252, 165, 165) else palette.textSecondary)
+            dotPerfMode.background = palette.indicatorDot(if (perfOn) ModeFxConstants.RED_CORE else palette.statusOff)
+            tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
+            tvPerfModeStatus.setTextColor(if (perfOn) perfAccentColor else palette.textSecondary)
+
+            val ecoAccentColor = if (palette.isDark) ModeFxConstants.GREEN_SOFT else ModeFxConstants.GREEN_DEEP
+            val ecoCardFill = if (palette.isDark) Color.argb(42, 16, 185, 129) else Color.argb(24, 5, 150, 105)
+            val ecoCardStroke = Color.argb(if (palette.isDark) 190 else 165, 16, 185, 129)
+            cardPowerSaverMode.background = palette.roundedCard(
+                fillColor = if (powerOn) ecoCardFill else palette.surfaceTile,
+                strokeColor = if (powerOn) ecoCardStroke else palette.borderSubtle,
+                strokePx = cardStrokePx,
+                radiusPx = dpF(14),
+                density = density
+            )
+            ivPowerSaver.setColorFilter(if (powerOn) ecoAccentColor else palette.textSecondary)
+            tvPowerSaverTitle.setTextColor(if (powerOn) ecoAccentColor else palette.textPrimary)
+            tvPowerSaverSubtitle.text = if (powerOn) {
+                "省电静谧 · 60Hz与翠绿柔光生效中"
+            } else {
+                "锁定60Hz · 降功耗去动画 · 长按预览"
+            }
+            tvPowerSaverSubtitle.setTextColor(if (powerOn && palette.isDark) Color.argb(225, 167, 243, 208) else palette.textSecondary)
+            dotPowerSaver.background = palette.indicatorDot(if (powerOn) ModeFxConstants.GREEN_MAIN else palette.statusOff)
             tvPowerSaverStatus.text = if (powerOn) "已开启" else "已关闭"
-            tvPowerSaverStatus.setTextColor(if (powerOn) palette.accent else palette.textSecondary)
+            tvPowerSaverStatus.setTextColor(if (powerOn) ecoAccentColor else palette.textSecondary)
+
+            // 护眼模式卡片 + 展开的色调胶囊与强度滑块
+            val eyeOn = isEyeCareEnabledCached
+            val eyeTone = eyeCareToneCached
+            val eyePct = eyeCareIntensityCached
+            cardEyeCareMode.background = palette.roundedCard(
+                fillColor = if (eyeOn) palette.surfaceTileActive else palette.surfaceTile,
+                strokeColor = if (eyeOn) palette.borderActive else palette.borderSubtle,
+                strokePx = cardStrokePx,
+                radiusPx = dpF(14),
+                density = density
+            )
+            val eyeIconColor = if (eyeOn) {
+                when (eyeTone) {
+                    ModeFxConstants.EYE_TONE_SAGE -> ModeFxConstants.GREEN_MAIN
+                    ModeFxConstants.EYE_TONE_NIGHT -> Color.argb(255, 217, 138, 66)
+                    else -> Color.argb(255, 232, 169, 64)
+                }
+            } else palette.textSecondary
+            ivEyeCare.setColorFilter(eyeIconColor)
+            tvEyeCareTitle.setTextColor(palette.textPrimary)
+            tvEyeCareSubtitle.text = if (eyeOn) {
+                "${ModeFxConstants.toneLabel(eyeTone)} · ${eyePct}%"
+            } else {
+                "柔和滤镜 · 色调与强度可调"
+            }
+            tvEyeCareSubtitle.setTextColor(palette.textSecondary)
+            dotEyeCare.background = palette.indicatorDot(if (eyeOn) eyeIconColor else palette.statusOff)
+            tvEyeCareStatus.text = if (eyeOn) "已开启" else "已关闭"
+            tvEyeCareStatus.setTextColor(if (eyeOn) palette.accent else palette.textSecondary)
+            layoutEyeCareControls.visibility = if (eyeOn) View.VISIBLE else View.GONE
+            tvEyeCareSliderLabel.setTextColor(palette.textSecondary)
+            tvEyeCarePercent.text = "${eyePct}%"
+            tvEyeCarePercent.setTextColor(palette.textPrimary)
+            if (seekEyeCareIntensity.progress != eyePct) {
+                seekEyeCareIntensity.progress = eyePct
+            }
+            val eyeChipPairs = listOf(
+                ModeFxConstants.EYE_TONE_AMBER to chipEyeToneAmber,
+                ModeFxConstants.EYE_TONE_PAPER to chipEyeTonePaper,
+                ModeFxConstants.EYE_TONE_SAGE to chipEyeToneSage,
+                ModeFxConstants.EYE_TONE_NIGHT to chipEyeToneNight
+            )
+            for ((toneId, chip) in eyeChipPairs) {
+                val selected = toneId == eyeTone
+                chip.background = palette.pillCard(
+                    fillColor = if (selected) palette.surfacePillActive else palette.surfacePill,
+                    strokeColor = if (selected) palette.borderActive else palette.borderSubtle,
+                    strokePx = pillStrokePx,
+                    radiusPx = dpF(10),
+                    density = density
+                )
+                chip.setTextColor(if (selected) palette.accent else palette.textSecondary)
+                chip.setTypeface(chip.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            }
 
             val pipSupported = canUsePip()
             val pipOn = pipSupported && isPipKeepAliveEnabledCached
@@ -5033,8 +5214,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             applyPowerModeState(injectWeb = true)
             updatePictureInPictureParams()
             renderConsoleUiState()
+            if (next) {
+                playModeBurst(ModeFxConstants.MODE_PERF_RED)
+            }
             val baseMsg = getString(if (next) R.string.perf_mode_enabled else R.string.perf_mode_disabled)
             Toast.makeText(this, "$baseMsg$extraNote", Toast.LENGTH_SHORT).show()
+        }
+        cardPerformanceMode.setOnLongClickListener {
+            playModeBurst(ModeFxConstants.MODE_PERF_RED)
+            true
         }
 
         cardPowerSaverMode.setOnClickListener {
@@ -5057,9 +5245,56 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             applyPowerModeState(injectWeb = true)
             updatePictureInPictureParams()
             renderConsoleUiState()
+            if (next) {
+                playModeBurst(ModeFxConstants.MODE_ECO_GREEN)
+            }
             val baseMsg = getString(if (next) R.string.power_saver_enabled else R.string.power_saver_disabled)
             Toast.makeText(this, "$baseMsg$extraNote", Toast.LENGTH_SHORT).show()
         }
+        cardPowerSaverMode.setOnLongClickListener {
+            playModeBurst(ModeFxConstants.MODE_ECO_GREEN)
+            true
+        }
+
+        layoutEyeCareHeader.setOnClickListener {
+            val next = !isEyeCareEnabledCached
+            isEyeCareEnabledCached = next
+            prefs.edit().putBoolean(KEY_EYE_CARE_ENABLED, next).apply()
+            updateAllEyeCareOverlays()
+            renderConsoleUiState()
+            ViewCompat.requestApplyInsets(dialogView)
+            val msgRes = if (next) R.string.eye_care_enabled else R.string.eye_care_disabled
+            Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
+        }
+        listOf(
+            ModeFxConstants.EYE_TONE_AMBER to chipEyeToneAmber,
+            ModeFxConstants.EYE_TONE_PAPER to chipEyeTonePaper,
+            ModeFxConstants.EYE_TONE_SAGE to chipEyeToneSage,
+            ModeFxConstants.EYE_TONE_NIGHT to chipEyeToneNight
+        ).forEach { (toneId, chip) ->
+            chip.setOnClickListener {
+                if (eyeCareToneCached != toneId) {
+                    eyeCareToneCached = toneId
+                    prefs.edit().putInt(KEY_EYE_CARE_TONE, toneId).apply()
+                    updateAllEyeCareOverlays()
+                    renderConsoleUiState()
+                }
+            }
+        }
+        seekEyeCareIntensity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val pct = progress.coerceIn(0, 100)
+                eyeCareIntensityCached = pct
+                tvEyeCarePercent.text = "${pct}%"
+                tvEyeCareSubtitle.text = "${ModeFxConstants.toneLabel(eyeCareToneCached)} · ${pct}%"
+                updateAllEyeCareOverlays()
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                prefs.edit().putInt(KEY_EYE_CARE_INTENSITY, eyeCareIntensityCached).apply()
+            }
+        })
 
         cardPipKeepAlive.setOnClickListener {
             if (!canUsePip()) {
@@ -5196,6 +5431,23 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 win.setGravity(Gravity.BOTTOM)
                 win.setLayout(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT)
                 win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
+                attachEyeCareOverlay(win)
+            }
+            layoutSettingsRoot.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
+                val targetH = v.height
+                val lp = viewConsoleAmbientFx.layoutParams
+                if (targetH > 0 && lp.height != targetH) {
+                    lp.height = targetH
+                    viewConsoleAmbientFx.layoutParams = lp
+                }
+            }
+            layoutSettingsRoot.post {
+                val targetH = layoutSettingsRoot.height
+                val lp = viewConsoleAmbientFx.layoutParams
+                if (targetH > 0 && lp.height != targetH) {
+                    lp.height = targetH
+                    viewConsoleAmbientFx.layoutParams = lp
+                }
             }
 
             fun updateSheetScrollHeight(imeBottomPx: Int = 0) {
@@ -5247,7 +5499,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             keyEvent?.let { handleVolumeComboKeyEvent(it) } ?: false
         }
         createdDialog.setOnDismissListener {
+            viewConsoleAmbientFx.stop()
+            viewConsoleGauge.stop()
+            if (activeConsoleAmbientFx === viewConsoleAmbientFx) activeConsoleAmbientFx = null
+            if (activeConsoleGauge === viewConsoleGauge) activeConsoleGauge = null
             if (settingsDialog === createdDialog) {
+                activeModeBurstView?.cancel()
+                activeModeBurstView = null
                 settingsDialog = null
                 refreshConsoleUiCallback = null
             }
@@ -6112,9 +6370,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.5.3" } ?: "1.5.3"
+            info.versionName?.trim()?.ifEmpty { "1.5.4" } ?: "1.5.4"
         } catch (_: Exception) {
-            "1.5.3"
+            "1.5.4"
         }
     }
 
@@ -6783,6 +7041,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         fun onGenerationStateChanged(generating: Boolean) {
             isGeneratingInWeb = generating
             mainHandler.post {
+                updateGearModeVisual()
                 if (isInPipModeNow()) updatePipStatusText()
                 if (generating && !isActivityResumed && prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) {
                     bgWatchdogStartMs = SystemClock.elapsedRealtime()
@@ -6795,6 +7054,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         fun onReplyFinished(characterName: String?) {
             isGeneratingInWeb = false
             runOnUiThread {
+                updateGearModeVisual()
                 if (isInPipModeNow()) updatePipStatusText()
                 if (!prefs.getBoolean(KEY_BG_REPLY_NOTIFY, true)) return@runOnUiThread
                 // 仅在 App 切到后台、小窗或息屏时弹出系统提醒，前台全屏观看时不打扰
@@ -6890,6 +7150,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         // 避免在 WebView 之上叠加带软件模糊半径的浮标阴影（减少合成器开销）
         tvBatteryIndicator.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
         tvTimeIndicator.setShadowLayer(0f, 0f, 0f, Color.TRANSPARENT)
+        updateGearModeVisual()
 
         if (injectWeb && !mainWebViewDestroyed) {
             injectPerformanceModeScript(isPerfModeEnabledCached)
@@ -8858,6 +9119,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
         }
         applyDisplayRefreshRate()
+        updateGearModeVisual()
+        updateAllEyeCareOverlays()
+        activeConsoleAmbientFx?.start()
+        activeConsoleGauge?.start()
         updatePictureInPictureParams()
         if (!mainWebViewDestroyed) {
             webView.resumeTimers()
@@ -8905,6 +9170,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         mainHandler.removeCallbacks(hidePasteBarRunnable)
         pasteAssistBar.visibility = View.GONE
+        stopGearPulse()
+        activeConsoleAmbientFx?.stop()
+        activeConsoleGauge?.stop()
+        activeModeBurstView?.cancel()
+        activeModeBurstView = null
         resetVolumeComboState()
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
@@ -8927,6 +9197,12 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     override fun onDestroy() {
         isActivityDestroying = true
         stopBgWatchdog()
+        stopGearPulse()
+        activeConsoleAmbientFx?.stop()
+        activeConsoleGauge?.stop()
+        activeModeBurstView?.cancel()
+        activeModeBurstView = null
+        eyeCareOverlays.clear()
         mainHandler.removeCallbacksAndMessages(null)
         unregisterBatteryReceiver()
         unregisterTimeReceiver()

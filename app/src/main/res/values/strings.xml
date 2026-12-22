@@ -79,4 +79,7 @@
     <string name="pip_keep_alive_enabled">已开启小窗保活（切后台自动缩为小窗，全力运行不冻结）</string>
     <string name="pip_keep_alive_disabled">已关闭小窗后台保活</string>
     <string name="pip_not_supported">当前系统不支持画中画小窗（需 Android 8.0+）</string>
+    <string name="eye_care_title">护眼模式</string>
+    <string name="eye_care_enabled">已开启护眼模式（可在下方卡片调节色调与强度）</string>
+    <string name="eye_care_disabled">已关闭护眼模式</string>
 </resources>
