@@ -151,6 +151,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_EYE_CARE_ENABLED = "eye_care_enabled"
         private const val KEY_EYE_CARE_TONE = "eye_care_tone"
         private const val KEY_EYE_CARE_INTENSITY = "eye_care_intensity"
+        private const val KEY_MODE_FX_ENABLED = "mode_fx_enabled"
+        private const val KEY_REDUCE_MOTION = "reduce_motion_static_fx"
         private const val EYE_CARE_DEFAULT_INTENSITY = 35
         private const val EYE_CARE_OVERLAY_TAG = "st_eye_care_overlay"
 
@@ -361,6 +363,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isPowerSaverEnabledCached = false
     private var isPipKeepAliveEnabledCached = false
     private var isEyeCareEnabledCached = false
+    private var isModeFxEnabledCached = true
+    private var isReduceMotionCached = false
     private var eyeCareToneCached = ModeFxConstants.EYE_TONE_AMBER
     private var eyeCareIntensityCached = EYE_CARE_DEFAULT_INTENSITY
 
@@ -625,6 +629,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         KeepAliveService.setPowerSaver(isPowerSaverEnabledCached)
         isPipKeepAliveEnabledCached = canUsePip() && prefs.getBoolean(KEY_PIP_KEEP_ALIVE, false)
         isEyeCareEnabledCached = prefs.getBoolean(KEY_EYE_CARE_ENABLED, false)
+        isModeFxEnabledCached = prefs.getBoolean(KEY_MODE_FX_ENABLED, true)
+        isReduceMotionCached = prefs.getBoolean(KEY_REDUCE_MOTION, false)
         eyeCareToneCached = prefs.getInt(KEY_EYE_CARE_TONE, ModeFxConstants.EYE_TONE_AMBER)
         eyeCareIntensityCached = prefs.getInt(KEY_EYE_CARE_INTENSITY, EYE_CARE_DEFAULT_INTENSITY).coerceIn(0, 100)
         attachEyeCareOverlay(window)
@@ -3991,11 +3997,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private fun dpF(value: Int): Float =
         value * resources.displayMetrics.density
 
-    private fun getCurrentModeFxKind(): Int = when {
-        isPerfModeEnabledCached -> ModeFxConstants.MODE_PERF_RED
-        isPowerSaverEnabledCached -> ModeFxConstants.MODE_ECO_GREEN
-        else -> ModeFxConstants.MODE_NONE
+    private fun getActiveModeEffectSpec(): ModeEffectSpec? {
+        if (!isModeFxEnabledCached) return null
+        val pal = getCurrentConsolePalette()
+        val fx = pal.effectsConfig
+        return when {
+            isPerfModeEnabledCached -> (fx?.perf ?: ModeEffectSpec.defaultPerf()).takeIf { it.enabled }
+            isPowerSaverEnabledCached -> (fx?.eco ?: ModeEffectSpec.defaultEco()).takeIf { it.enabled }
+            else -> null
+        }
     }
+
+    private fun getPerfEffectSpec(palette: ConsoleThemePalette): ModeEffectSpec =
+        palette.effectsConfig?.perf ?: ModeEffectSpec.defaultPerf()
+
+    private fun getEcoEffectSpec(palette: ConsoleThemePalette): ModeEffectSpec =
+        palette.effectsConfig?.eco ?: ModeEffectSpec.defaultEco()
 
     /**
      * 将极轻量的纯色护眼滤镜层挂到目标 Window 的 decorView 顶层（完全点击穿透，无需悬浮窗权限）。
@@ -4058,8 +4075,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
      * 在当前最顶层可见窗口（优先控制台弹窗 window，其次 Activity decorView）播放一次性切换爆发特效。
      * 始终放在护眼滤镜层之下，这样开启护眼模式时红/绿爆发光也会被柔和护眼色温包裹。
      */
-    private fun playModeBurst(mode: Int) {
-        if (mode == ModeFxConstants.MODE_NONE || isFinishing || isDestroyed) return
+    private fun playModeBurst(spec: ModeEffectSpec, ignoreMasterSwitch: Boolean = false) {
+        if ((!ignoreMasterSwitch && (!isModeFxEnabledCached || isReduceMotionCached)) || !spec.enabled || spec.burstStyle == "none" || isFinishing || isDestroyed) return
         activeModeBurstView?.cancel()
         activeModeBurstView = null
 
@@ -4068,7 +4085,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             ?: return
         val burst = ModeBurstOverlayView(
             context = this,
-            mode = mode,
+            spec = spec,
             isLightMode = !isEffectiveDarkMode()
         ) {
             activeModeBurstView = null
@@ -4098,15 +4115,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
     private fun updateGearModeVisual() {
         if (!::btnQuickSettings.isInitialized) return
-        val mode = getCurrentModeFxKind()
-        if (mode == ModeFxConstants.MODE_PERF_RED) {
+        val spec = getActiveModeEffectSpec()
+        if (spec != null && spec.showGearAccent && isPerfModeEnabledCached) {
+            val fillC = ModeFxConstants.withAlphaInt(ModeFxConstants.darken(spec.scrimColor, 0.72f), 112)
             btnQuickSettings.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(102, 42, 8, 12))
-                setStroke(dp(1).coerceAtLeast(2), Color.argb(205, 255, 84, 112))
+                setColor(fillC)
+                setStroke(dp(1).coerceAtLeast(2), ModeFxConstants.withAlphaInt(spec.primaryColor, 205))
             }
-            btnQuickSettings.setTextColor(Color.argb(245, 255, 214, 220))
-            if (isGeneratingInWeb && isActivityResumed) {
+            btnQuickSettings.setTextColor(ModeFxConstants.withAlphaInt(spec.coreColor, 245))
+            if (isGeneratingInWeb && isActivityResumed && !isReduceMotionCached) {
                 if (gearPulseAnimator == null) {
                     gearPulseAnimator = ValueAnimator.ofFloat(0.46f, 0.90f).apply {
                         duration = 950L
@@ -4122,14 +4140,15 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 stopGearPulse()
                 btnQuickSettings.alpha = 0.56f
             }
-        } else if (mode == ModeFxConstants.MODE_ECO_GREEN) {
+        } else if (spec != null && spec.showGearAccent && isPowerSaverEnabledCached) {
             stopGearPulse()
+            val fillC = ModeFxConstants.withAlphaInt(ModeFxConstants.darken(spec.scrimColor, 0.72f), 96)
             btnQuickSettings.background = GradientDrawable().apply {
                 shape = GradientDrawable.OVAL
-                setColor(Color.argb(92, 6, 38, 28))
-                setStroke(dp(1).coerceAtLeast(2), Color.argb(175, 110, 231, 183))
+                setColor(fillC)
+                setStroke(dp(1).coerceAtLeast(2), ModeFxConstants.withAlphaInt(spec.secondaryColor, 175))
             }
-            btnQuickSettings.setTextColor(Color.argb(235, 209, 250, 229))
+            btnQuickSettings.setTextColor(ModeFxConstants.withAlphaInt(spec.coreColor, 235))
             btnQuickSettings.alpha = 0.40f
         } else {
             stopGearPulse()
@@ -4452,6 +4471,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val ivChevronAppearance = dialogView.findViewById<ImageView>(R.id.ivChevronAppearance)
         val divRow4 = dialogView.findViewById<View>(R.id.divRow4)
 
+        val rowModeFxToggle = dialogView.findViewById<LinearLayout>(R.id.rowModeFxToggle)
+        val ivRowModeFx = dialogView.findViewById<ImageView>(R.id.ivRowModeFx)
+        val tvRowModeFxTitle = dialogView.findViewById<TextView>(R.id.tvRowModeFxTitle)
+        val tvRowModeFxSummary = dialogView.findViewById<TextView>(R.id.tvRowModeFxSummary)
+        val dotRowModeFx = dialogView.findViewById<View>(R.id.dotRowModeFx)
+        val tvRowModeFxStatus = dialogView.findViewById<TextView>(R.id.tvRowModeFxStatus)
+        val divRow5 = dialogView.findViewById<View>(R.id.divRow5)
+
+        val rowReduceMotionToggle = dialogView.findViewById<LinearLayout>(R.id.rowReduceMotionToggle)
+        val ivRowReduceMotion = dialogView.findViewById<ImageView>(R.id.ivRowReduceMotion)
+        val tvRowReduceMotionTitle = dialogView.findViewById<TextView>(R.id.tvRowReduceMotionTitle)
+        val tvRowReduceMotionSummary = dialogView.findViewById<TextView>(R.id.tvRowReduceMotionSummary)
+        val dotRowReduceMotion = dialogView.findViewById<View>(R.id.dotRowReduceMotion)
+        val tvRowReduceMotionStatus = dialogView.findViewById<TextView>(R.id.tvRowReduceMotionStatus)
+        val divRow6 = dialogView.findViewById<View>(R.id.divRow6)
+
         val rowUpdateSettings = dialogView.findViewById<LinearLayout>(R.id.rowUpdateSettings)
         val ivRowUpdate = dialogView.findViewById<ImageView>(R.id.ivRowUpdate)
         val tvRowUpdateTitle = dialogView.findViewById<TextView>(R.id.tvRowUpdateTitle)
@@ -4526,8 +4561,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         divRow2.setBackgroundColor(palette.divider)
         divRow3.setBackgroundColor(palette.divider)
         divRow4.setBackgroundColor(palette.divider)
+        divRow5.setBackgroundColor(palette.divider)
+        divRow6.setBackgroundColor(palette.divider)
 
-        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowAppearance, ivRowUpdate).forEach {
+        listOf(ivRowNotify, ivRowDisplay, ivRowTrigger, ivRowAppearance, ivRowModeFx, ivRowReduceMotion, ivRowUpdate).forEach {
             it.setColorFilter(palette.textSecondary)
         }
         if (palette.isInk || palette.isPixelWinter) {
@@ -4536,10 +4573,10 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         listOf(ivChevronNotify, ivChevronDisplay, ivChevronTrigger, ivChevronAppearance, ivChevronUpdate).forEach {
             it.setColorFilter(palette.textSecondary)
         }
-        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowAppearanceTitle, tvRowUpdateTitle).forEach {
+        listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowAppearanceTitle, tvRowModeFxTitle, tvRowReduceMotionTitle, tvRowUpdateTitle).forEach {
             it.setTextColor(palette.textPrimary)
         }
-        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary, tvRowUpdateVersion).forEach {
+        listOf(tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary, tvRowModeFxSummary, tvRowReduceMotionSummary, tvRowUpdateVersion).forEach {
             it.setTextColor(palette.textSecondary)
         }
         tvConsoleFooterHint.setTextColor(palette.textSecondary)
@@ -4598,7 +4635,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
             cfg.rowTitleSizeSp?.let { sz ->
-                listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowAppearanceTitle, tvRowUpdateTitle).forEach {
+                listOf(tvRowNotifyTitle, tvRowDisplayTitle, tvRowTriggerTitle, tvRowAppearanceTitle, tvRowModeFxTitle, tvRowReduceMotionTitle, tvRowUpdateTitle).forEach {
                     it.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
                 }
             }
@@ -4607,7 +4644,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     tvTileScreenOnStatus, tvTileBgAliveStatus, tvTileReplyNotifyStatus, tvTileBackNavStatus,
                     tvPerfModeSubtitle, tvPerfModeStatus, tvPowerSaverSubtitle, tvPowerSaverStatus,
                     tvEyeCareSubtitle, tvEyeCareStatus, tvPipKeepAliveSubtitle, tvPipKeepAliveStatus,
-                    tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary, tvRowUpdateVersion
+                    tvRowNotifySummary, tvRowDisplaySummary, tvRowTriggerSummary, tvRowAppearanceSummary,
+                    tvRowModeFxSummary, tvRowModeFxStatus, tvRowReduceMotionSummary, tvRowReduceMotionStatus, tvRowUpdateVersion
                 ).forEach {
                     it.setTextSize(TypedValue.COMPLEX_UNIT_SP, sz)
                 }
@@ -4663,20 +4701,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.rowMinHeightDp?.let { mhDp ->
                 val mhPx = dp(mhDp)
-                listOf(rowNotifySettings, rowDisplaySettings, rowTriggerSettings, rowConsoleAppearance, rowUpdateSettings).forEach {
+                listOf(rowNotifySettings, rowDisplaySettings, rowTriggerSettings, rowConsoleAppearance, rowModeFxToggle, rowReduceMotionToggle, rowUpdateSettings).forEach {
                     it.minimumHeight = mhPx
                 }
             }
             cfg.showDividers?.let { show ->
-                listOf(divRow1, divRow2, divRow3, divRow4).forEach {
+                listOf(divRow1, divRow2, divRow3, divRow4, divRow5, divRow6).forEach {
                     it.visibility = if (show) View.VISIBLE else View.GONE
                 }
             }
             cfg.dividerThicknessPx?.let { thick ->
                 if (thick <= 0) {
-                    listOf(divRow1, divRow2, divRow3, divRow4).forEach { it.visibility = View.GONE }
+                    listOf(divRow1, divRow2, divRow3, divRow4, divRow5, divRow6).forEach { it.visibility = View.GONE }
                 } else {
-                    listOf(divRow1, divRow2, divRow3, divRow4).forEach {
+                    listOf(divRow1, divRow2, divRow3, divRow4, divRow5, divRow6).forEach {
                         it.layoutParams = (it.layoutParams as LinearLayout.LayoutParams).apply {
                             height = thick
                         }
@@ -4685,7 +4723,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             cfg.showStatusDots?.let { show ->
                 val vis = if (show) View.VISIBLE else View.GONE
-                listOf(dotTileScreenOn, dotTileBgAlive, dotTileReplyNotify, dotTileBackNav, dotPerfMode, dotPowerSaver, dotEyeCare, dotPipKeepAlive).forEach {
+                listOf(dotTileScreenOn, dotTileBgAlive, dotTileReplyNotify, dotTileBackNav, dotPerfMode, dotPowerSaver, dotEyeCare, dotPipKeepAlive, dotRowModeFx, dotRowReduceMotion).forEach {
                     it.visibility = vis
                 }
             }
@@ -4941,12 +4979,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
             val perfOn = isPerfModeEnabledCached
             val powerOn = isPowerSaverEnabledCached
-            val fxMode = getCurrentModeFxKind()
+            val perfSpec = getPerfEffectSpec(palette)
+            val ecoSpec = getEcoEffectSpec(palette)
+            val activeSpec = when {
+                !isModeFxEnabledCached -> null
+                perfOn -> perfSpec.takeIf { it.enabled }
+                powerOn -> ecoSpec.takeIf { it.enabled }
+                else -> null
+            }
 
-            // 控制台顶层外框与常驻氛围特效随模式联动（性能模式=赤红机甲，省电模式=静谧翠绿）
+            // 模式特效总开关与防卡顿静态开关状态同步
+            ivRowModeFx.setColorFilter(if (isModeFxEnabledCached) palette.accent else palette.textSecondary)
+            dotRowModeFx.background = palette.indicatorDot(if (isModeFxEnabledCached) palette.statusOn else palette.statusOff)
+            tvRowModeFxStatus.text = if (isModeFxEnabledCached) "已开启" else "已关闭"
+            tvRowModeFxStatus.setTextColor(if (isModeFxEnabledCached) palette.accent else palette.textSecondary)
+            tvRowModeFxSummary.text = if (isModeFxEnabledCached) {
+                "切换过场与常驻氛围 · 长按预览"
+            } else {
+                "已关闭全部特效（仅保留配色变化）"
+            }
+
+            ivRowReduceMotion.setColorFilter(if (isReduceMotionCached) palette.accent else palette.textSecondary)
+            dotRowReduceMotion.background = palette.indicatorDot(if (isReduceMotionCached) palette.statusOn else palette.statusOff)
+            tvRowReduceMotionStatus.text = if (isReduceMotionCached) "已开启" else "已关闭"
+            tvRowReduceMotionStatus.setTextColor(if (isReduceMotionCached) palette.accent else palette.textSecondary)
+            tvRowReduceMotionSummary.text = if (isReduceMotionCached) {
+                "已停用动画，仅保留静态配色与描边"
+            } else {
+                "仅保留静态配色与描边，防手机卡顿"
+            }
+
+            // 控制台顶层外框与常驻氛围特效随模式及外观 JSON 自定义特效联动
             viewConsoleAmbientFx.setTopRadiusPx(dpF(20))
-            viewConsoleAmbientFx.setState(fxMode, palette.isDark)
-            viewConsoleGauge.setState(fxMode, palette.isDark)
+            viewConsoleAmbientFx.setSpec(activeSpec, palette.isDark, isStaticOnly = isReduceMotionCached)
+            viewConsoleGauge.setSpec(activeSpec, palette.isDark, isStaticOnly = isReduceMotionCached)
             activeConsoleAmbientFx = viewConsoleAmbientFx
             activeConsoleGauge = viewConsoleGauge
 
@@ -4957,9 +5023,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
             layoutSettingsRoot.background = sheetBaseBg
 
-            val perfAccentColor = if (palette.isDark) ModeFxConstants.RED_CORE else ModeFxConstants.RED_LIGHT_INK
-            val perfCardFill = if (palette.isDark) Color.argb(46, 239, 68, 68) else Color.argb(24, 220, 38, 38)
-            val perfCardStroke = Color.argb(if (palette.isDark) 210 else 185, 239, 68, 68)
+            val perfAccentColor = if (palette.isDark) perfSpec.primaryColor else ModeFxConstants.darken(perfSpec.primaryColor, 0.72f)
+            val perfCardFill = ModeFxConstants.withAlpha(perfSpec.secondaryColor, if (palette.isDark) perfSpec.cardFillAlpha else perfSpec.cardFillAlpha * 0.58f)
+            val perfCardStroke = ModeFxConstants.withAlpha(perfSpec.secondaryColor, if (palette.isDark) perfSpec.cardStrokeAlpha else perfSpec.cardStrokeAlpha * 0.88f)
             cardPerformanceMode.background = palette.roundedCard(
                 fillColor = if (perfOn) perfCardFill else palette.surfaceTile,
                 strokeColor = if (perfOn) perfCardStroke else palette.borderSubtle,
@@ -4968,20 +5034,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 density = density
             )
             ivPerfMode.setColorFilter(if (perfOn) perfAccentColor else palette.textSecondary)
+            tvPerfModeTitle.text = perfSpec.cardTitle.ifEmpty { getString(R.string.perf_mode_title) }
             tvPerfModeTitle.setTextColor(if (perfOn) perfAccentColor else palette.textPrimary)
             tvPerfModeSubtitle.text = if (perfOn) {
-                "OVERDRIVE · 高刷加速与赤红特效已激活"
+                perfSpec.cardSubOn.ifEmpty { "${perfSpec.heroTitle.ifEmpty { "OVERDRIVE" }} · 高刷与特效已激活" }
             } else {
-                "高刷解锁 · 去模糊 · 长按预览赤红特效"
+                perfSpec.cardSubOff.ifEmpty { "高刷解锁 · 去模糊 · 长按预览特效" }
             }
-            tvPerfModeSubtitle.setTextColor(if (perfOn && palette.isDark) Color.argb(230, 252, 165, 165) else palette.textSecondary)
-            dotPerfMode.background = palette.indicatorDot(if (perfOn) ModeFxConstants.RED_CORE else palette.statusOff)
-            tvPerfModeStatus.text = if (perfOn) "全开" else "标准"
+            tvPerfModeSubtitle.setTextColor(if (perfOn && palette.isDark) ModeFxConstants.withAlphaInt(perfSpec.coreColor, 228) else palette.textSecondary)
+            dotPerfMode.background = palette.indicatorDot(if (perfOn) perfSpec.primaryColor else palette.statusOff)
+            tvPerfModeStatus.text = if (perfOn) {
+                perfSpec.cardStatusOn.ifEmpty { "全开" }
+            } else {
+                perfSpec.cardStatusOff.ifEmpty { "标准" }
+            }
             tvPerfModeStatus.setTextColor(if (perfOn) perfAccentColor else palette.textSecondary)
 
-            val ecoAccentColor = if (palette.isDark) ModeFxConstants.GREEN_SOFT else ModeFxConstants.GREEN_DEEP
-            val ecoCardFill = if (palette.isDark) Color.argb(42, 16, 185, 129) else Color.argb(24, 5, 150, 105)
-            val ecoCardStroke = Color.argb(if (palette.isDark) 190 else 165, 16, 185, 129)
+            val ecoAccentColor = if (palette.isDark) ecoSpec.secondaryColor else ModeFxConstants.darken(ecoSpec.primaryColor, 0.78f)
+            val ecoCardFill = ModeFxConstants.withAlpha(ecoSpec.primaryColor, if (palette.isDark) ecoSpec.cardFillAlpha else ecoSpec.cardFillAlpha * 0.58f)
+            val ecoCardStroke = ModeFxConstants.withAlpha(ecoSpec.primaryColor, if (palette.isDark) ecoSpec.cardStrokeAlpha else ecoSpec.cardStrokeAlpha * 0.88f)
             cardPowerSaverMode.background = palette.roundedCard(
                 fillColor = if (powerOn) ecoCardFill else palette.surfaceTile,
                 strokeColor = if (powerOn) ecoCardStroke else palette.borderSubtle,
@@ -4990,15 +5061,20 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 density = density
             )
             ivPowerSaver.setColorFilter(if (powerOn) ecoAccentColor else palette.textSecondary)
+            tvPowerSaverTitle.text = ecoSpec.cardTitle.ifEmpty { getString(R.string.power_saver_title) }
             tvPowerSaverTitle.setTextColor(if (powerOn) ecoAccentColor else palette.textPrimary)
             tvPowerSaverSubtitle.text = if (powerOn) {
-                "省电静谧 · 60Hz与翠绿柔光生效中"
+                ecoSpec.cardSubOn.ifEmpty { "省电静谧 · 60Hz与柔光生效中" }
             } else {
-                "锁定60Hz · 降功耗去动画 · 长按预览"
+                ecoSpec.cardSubOff.ifEmpty { "锁定60Hz · 降功耗去动画 · 长按预览" }
             }
-            tvPowerSaverSubtitle.setTextColor(if (powerOn && palette.isDark) Color.argb(225, 167, 243, 208) else palette.textSecondary)
-            dotPowerSaver.background = palette.indicatorDot(if (powerOn) ModeFxConstants.GREEN_MAIN else palette.statusOff)
-            tvPowerSaverStatus.text = if (powerOn) "已开启" else "已关闭"
+            tvPowerSaverSubtitle.setTextColor(if (powerOn && palette.isDark) ModeFxConstants.withAlphaInt(ecoSpec.coreColor, 225) else palette.textSecondary)
+            dotPowerSaver.background = palette.indicatorDot(if (powerOn) ecoSpec.primaryColor else palette.statusOff)
+            tvPowerSaverStatus.text = if (powerOn) {
+                ecoSpec.cardStatusOn.ifEmpty { "已开启" }
+            } else {
+                ecoSpec.cardStatusOff.ifEmpty { "已关闭" }
+            }
             tvPowerSaverStatus.setTextColor(if (powerOn) ecoAccentColor else palette.textSecondary)
 
             // 护眼模式卡片 + 展开的色调胶囊与强度滑块
@@ -5215,13 +5291,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             updatePictureInPictureParams()
             renderConsoleUiState()
             if (next) {
-                playModeBurst(ModeFxConstants.MODE_PERF_RED)
+                playModeBurst(getPerfEffectSpec(getCurrentConsolePalette()))
             }
             val baseMsg = getString(if (next) R.string.perf_mode_enabled else R.string.perf_mode_disabled)
             Toast.makeText(this, "$baseMsg$extraNote", Toast.LENGTH_SHORT).show()
         }
         cardPerformanceMode.setOnLongClickListener {
-            playModeBurst(ModeFxConstants.MODE_PERF_RED)
+            playModeBurst(getPerfEffectSpec(getCurrentConsolePalette()))
             true
         }
 
@@ -5246,13 +5322,13 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             updatePictureInPictureParams()
             renderConsoleUiState()
             if (next) {
-                playModeBurst(ModeFxConstants.MODE_ECO_GREEN)
+                playModeBurst(getEcoEffectSpec(getCurrentConsolePalette()))
             }
             val baseMsg = getString(if (next) R.string.power_saver_enabled else R.string.power_saver_disabled)
             Toast.makeText(this, "$baseMsg$extraNote", Toast.LENGTH_SHORT).show()
         }
         cardPowerSaverMode.setOnLongClickListener {
-            playModeBurst(ModeFxConstants.MODE_ECO_GREEN)
+            playModeBurst(getEcoEffectSpec(getCurrentConsolePalette()))
             true
         }
 
@@ -5367,6 +5443,40 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 },
                 onNeedRebuild = { rebuildSettingsSheet() }
             )
+        }
+        rowModeFxToggle.setOnClickListener {
+            val next = !isModeFxEnabledCached
+            isModeFxEnabledCached = next
+            prefs.edit().putBoolean(KEY_MODE_FX_ENABLED, next).apply()
+            if (!next) {
+                activeModeBurstView?.cancel()
+                activeModeBurstView = null
+            }
+            updateGearModeVisual()
+            renderConsoleUiState()
+            Toast.makeText(this, if (next) "已开启模式特效" else "已关闭模式特效（仅保留配色）", Toast.LENGTH_SHORT).show()
+        }
+        rowModeFxToggle.setOnLongClickListener {
+            val pal = getCurrentConsolePalette()
+            val spec = if (isPowerSaverEnabledCached) getEcoEffectSpec(pal) else getPerfEffectSpec(pal)
+            playModeBurst(spec, ignoreMasterSwitch = true)
+            true
+        }
+        rowReduceMotionToggle.setOnClickListener {
+            val next = !isReduceMotionCached
+            isReduceMotionCached = next
+            prefs.edit().putBoolean(KEY_REDUCE_MOTION, next).apply()
+            if (next) {
+                activeModeBurstView?.cancel()
+                activeModeBurstView = null
+            }
+            updateGearModeVisual()
+            renderConsoleUiState()
+            Toast.makeText(
+                this,
+                if (next) "已关闭动态特效（仅保留静态配色与描边）" else "已恢复动态特效",
+                Toast.LENGTH_SHORT
+            ).show()
         }
         rowUpdateSettings.setOnClickListener {
             showUpdateSettingsDialog()

@@ -80,6 +80,116 @@ data class ImportedThemeVariant(
     val backdrop: ConsoleBackdropConfig?
 )
 
+data class ModeEffectSpec(
+    val enabled: Boolean = true,
+    val template: String = "mech_red",
+    val cardTitle: String = "",
+    val cardSubOff: String = "",
+    val cardSubOn: String = "",
+    val cardStatusOn: String = "",
+    val cardStatusOff: String = "",
+    val heroTitle: String = "OVERDRIVE",
+    val heroSubtitle: String = "MAX OUTPUT · 300%",
+    val sysLine1: String = "▶ LIMITER RELEASE",
+    val sysLabel: String = "OUTPUT",
+    val sysPct: String = "300%",
+    val sysLine3: String = "PERFORMANCE ··· ENGAGED",
+    val primaryColor: Int = Color.argb(255, 255, 84, 112),
+    val secondaryColor: Int = Color.argb(255, 239, 68, 68),
+    val coreColor: Int = Color.argb(255, 255, 225, 230),
+    val textColor: Int = Color.argb(255, 255, 255, 255),
+    val scrimColor: Int = Color.argb(255, 45, 6, 12),
+    val burstStyle: String = "mech",
+    val ambientStyle: String = "scan",
+    val exitStyle: String = "cutoff",
+    val showSysReadout: Boolean = true,
+    val showGrid: Boolean = true,
+    val showSpeedLines: Boolean = true,
+    val showParticles: Boolean = true,
+    val showCornerHud: Boolean = true,
+    val showScanlines: Boolean = true,
+    val showGauge: Boolean = true,
+    val glitchSlice: Boolean = true,
+    val durationMs: Long = 2400L,
+    val particleCount: Int = 14,
+    val ambientOpacity: Float = 1.0f,
+    val titleSizeSp: Float = 40f,
+    val shakeStrength: Float = 1.0f,
+    val targetFps: Int = 0, // 0 = 跟随屏幕最高刷新率 VSYNC (60/90/120Hz+)
+    val speedScale: Float = 1.0f,
+    val glowStrength: Float = 1.0f,
+    val scanlineOpacity: Float = 1.0f,
+    val scrimOpacity: Float = 1.0f,
+    val ringCount: Int = 2,
+    val particleSize: Float = 1.0f,
+    val cornerSizeDp: Float = 15f,
+    val letterSpacing: Float = 0.12f,
+    val titleOffsetY: Float = 0f,
+    val cardFillAlpha: Float = 0.18f,
+    val cardStrokeAlpha: Float = 0.82f,
+    val customHaptic: Boolean = true,
+    val showGearAccent: Boolean = true,
+    val gaugeBarCount: Int = 6,
+    val bannerEnabled: Boolean = true
+) {
+    companion object {
+        fun defaultPerf(): ModeEffectSpec = ModeEffectSpec()
+
+        fun defaultEco(): ModeEffectSpec = ModeEffectSpec(
+            enabled = true,
+            template = "eco_emerald",
+            heroTitle = "ECO MODE",
+            heroSubtitle = "QUIET · SAVING",
+            sysLine1 = "",
+            sysLabel = "ECO",
+            sysPct = "LOW",
+            sysLine3 = "",
+            primaryColor = Color.argb(255, 16, 185, 129),
+            secondaryColor = Color.argb(255, 110, 231, 183),
+            coreColor = Color.argb(255, 209, 250, 229),
+            textColor = Color.argb(255, 220, 252, 231),
+            scrimColor = Color.argb(255, 8, 42, 32),
+            burstStyle = "ripple",
+            ambientStyle = "mist",
+            exitStyle = "fade",
+            showSysReadout = false,
+            showGrid = false,
+            showSpeedLines = false,
+            showParticles = true,
+            showCornerHud = true,
+            showScanlines = false,
+            showGauge = true,
+            glitchSlice = false,
+            durationMs = 1900L,
+            particleCount = 8,
+            ambientOpacity = 0.9f,
+            titleSizeSp = 26f,
+            shakeStrength = 0f,
+            targetFps = 30, // 仅省电模式默认降帧至 30fps，节省功耗
+            speedScale = 0.85f,
+            glowStrength = 0.8f,
+            scanlineOpacity = 0.6f,
+            scrimOpacity = 0.9f,
+            ringCount = 2,
+            particleSize = 1.0f,
+            cornerSizeDp = 10f,
+            letterSpacing = 0.26f,
+            titleOffsetY = 0f,
+            cardFillAlpha = 0.16f,
+            cardStrokeAlpha = 0.74f,
+            customHaptic = false,
+            showGearAccent = true,
+            gaugeBarCount = 3,
+            bannerEnabled = false
+        )
+    }
+}
+
+data class ConsoleEffectsConfig(
+    val perf: ModeEffectSpec = ModeEffectSpec.defaultPerf(),
+    val eco: ModeEffectSpec = ModeEffectSpec.defaultEco()
+)
+
 data class ImportedConsoleTheme(
     val name: String,
     val baseStyle: Int?,
@@ -87,7 +197,8 @@ data class ImportedConsoleTheme(
     val layout: ConsoleLayoutConfig?,
     val backdrop: ConsoleBackdropConfig?,
     val darkVariant: ImportedThemeVariant? = null,
-    val lightVariant: ImportedThemeVariant? = null
+    val lightVariant: ImportedThemeVariant? = null,
+    val effects: ConsoleEffectsConfig? = null
 ) {
     fun colorsForMode(isDark: Boolean): JSONObject? {
         val variantColors = if (isDark) darkVariant?.colors else lightVariant?.colors
@@ -138,7 +249,8 @@ data class ConsoleThemePalette(
     val pixelShadow: Int = 0,
     val pixelHighlight: Int = 0,
     val layoutConfig: ConsoleLayoutConfig? = null,
-    val backdropConfig: ConsoleBackdropConfig? = null
+    val backdropConfig: ConsoleBackdropConfig? = null,
+    val effectsConfig: ConsoleEffectsConfig? = null
 ) {
     val isInk: Boolean get() = style == STYLE_INK
     val isPixelWinter: Boolean get() = style == STYLE_PIXEL_WINTER
@@ -978,7 +1090,7 @@ data class ConsoleThemePalette(
                 val indStr = lo.optString("indicatorShape", "").trim().lowercase().takeIf {
                     it in setOf("circle", "square", "rounded_square", "diamond", "bar")
                 }
-                val allowedOrder = setOf("bookmarks", "tiles", "perf", "pip", "rows", "easter")
+                val allowedOrder = setOf("bookmarks", "tiles", "perf", "power", "eye", "pip", "rows", "easter")
                 val orderList = lo.optJSONArray("order")?.let { arr ->
                     val list = mutableListOf<String>()
                     for (i in 0 until arr.length()) {
@@ -987,7 +1099,7 @@ data class ConsoleThemePalette(
                     }
                     list.takeIf { it.isNotEmpty() }
                 }
-                val allowedHidden = setOf("perf", "pip", "easter", "footer")
+                val allowedHidden = setOf("perf", "power", "eye", "pip", "easter", "footer")
                 val hiddenSet = lo.optJSONArray("hiddenSections")?.let { arr ->
                     val set = mutableSetOf<String>()
                     for (i in 0 until arr.length()) {
@@ -1081,12 +1193,119 @@ data class ConsoleThemePalette(
             val darkVariant = parseVariantObject(root.optJSONObject("dark"))
             val lightVariant = parseVariantObject(root.optJSONObject("light"))
 
+            fun parseEffectSpec(eo: JSONObject?, fallback: ModeEffectSpec): ModeEffectSpec {
+                if (eo == null) return fallback
+                fun optText(k: String, maxLen: Int, fb: String): String {
+                    return if (eo.has(k) && !eo.isNull(k)) {
+                        eo.optString(k, fb).trim().take(maxLen)
+                    } else fb
+                }
+                fun optColor(k: String, fb: Int): Int {
+                    return if (eo.has(k) && !eo.isNull(k)) {
+                        parseHexColor(eo.optString(k, "")) ?: fb
+                    } else fb
+                }
+                fun optBool(k: String, fb: Boolean): Boolean {
+                    return if (eo.has(k) && !eo.isNull(k)) eo.optBoolean(k, fb) else fb
+                }
+                val rawBurst = eo.optString("burstStyle", fallback.burstStyle).trim().lowercase()
+                val validBurst = if (rawBurst in setOf("mech", "ripple", "slash", "aurora", "pixel", "ink", "minimal", "none")) {
+                    rawBurst
+                } else fallback.burstStyle
+                val rawAmbient = eo.optString("ambientStyle", fallback.ambientStyle).trim().lowercase()
+                val validAmbient = if (rawAmbient in setOf("scan", "mist", "snow", "rain", "petals", "pulse_border", "none")) {
+                    rawAmbient
+                } else fallback.ambientStyle
+                val rawExit = eo.optString("exitStyle", fallback.exitStyle).trim().lowercase()
+                val validExit = if (rawExit in setOf("cutoff", "fade", "shrink", "zoom")) {
+                    rawExit
+                } else fallback.exitStyle
+                val dur = eo.optLong("durationMs", fallback.durationMs).coerceIn(600L, 4500L)
+                val pCount = eo.optInt("particleCount", fallback.particleCount).coerceIn(0, 28)
+                val ambOp = eo.optDouble("ambientOpacity", fallback.ambientOpacity.toDouble()).toFloat().coerceIn(0.1f, 1.5f)
+                val tSize = eo.optDouble("titleSizeSp", fallback.titleSizeSp.toDouble()).toFloat().coerceIn(16f, 48f)
+                val shake = eo.optDouble("shakeStrength", fallback.shakeStrength.toDouble()).toFloat().coerceIn(0f, 1.5f)
+                val fpsRaw = eo.optInt("targetFps", fallback.targetFps)
+                val fps = if (fpsRaw <= 0) 0 else fpsRaw.coerceIn(10, 120)
+                val spd = eo.optDouble("speedScale", fallback.speedScale.toDouble()).toFloat().coerceIn(0.3f, 3.0f)
+                val glow = eo.optDouble("glowStrength", fallback.glowStrength.toDouble()).toFloat().coerceIn(0f, 2.0f)
+                val scanOp = eo.optDouble("scanlineOpacity", fallback.scanlineOpacity.toDouble()).toFloat().coerceIn(0f, 2.5f)
+                val scrOp = eo.optDouble("scrimOpacity", fallback.scrimOpacity.toDouble()).toFloat().coerceIn(0f, 1.5f)
+                val rCnt = eo.optInt("ringCount", fallback.ringCount).coerceIn(0, 4)
+                val pSz = eo.optDouble("particleSize", fallback.particleSize.toDouble()).toFloat().coerceIn(0.4f, 2.5f)
+                val cSz = eo.optDouble("cornerSizeDp", fallback.cornerSizeDp.toDouble()).toFloat().coerceIn(6f, 32f)
+                val lSp = eo.optDouble("letterSpacing", fallback.letterSpacing.toDouble()).toFloat().coerceIn(0f, 0.6f)
+                val offY = eo.optDouble("titleOffsetY", fallback.titleOffsetY.toDouble()).toFloat().coerceIn(-0.30f, 0.30f)
+                val cfA = eo.optDouble("cardFillAlpha", fallback.cardFillAlpha.toDouble()).toFloat().coerceIn(0f, 0.6f)
+                val csA = eo.optDouble("cardStrokeAlpha", fallback.cardStrokeAlpha.toDouble()).toFloat().coerceIn(0f, 1.0f)
+                val gCnt = eo.optInt("gaugeBarCount", fallback.gaugeBarCount).coerceIn(3, 10)
+                return ModeEffectSpec(
+                    enabled = optBool("enabled", fallback.enabled),
+                    template = optText("template", 32, fallback.template),
+                    cardTitle = optText("cardTitle", 16, fallback.cardTitle),
+                    cardSubOff = optText("cardSubOff", 32, fallback.cardSubOff),
+                    cardSubOn = optText("cardSubOn", 32, fallback.cardSubOn),
+                    cardStatusOn = optText("cardStatusOn", 8, fallback.cardStatusOn),
+                    cardStatusOff = optText("cardStatusOff", 8, fallback.cardStatusOff),
+                    heroTitle = optText("heroTitle", 20, fallback.heroTitle),
+                    heroSubtitle = optText("heroSubtitle", 32, fallback.heroSubtitle),
+                    sysLine1 = optText("sysLine1", 32, fallback.sysLine1),
+                    sysLabel = optText("sysLabel", 16, fallback.sysLabel),
+                    sysPct = optText("sysPct", 10, fallback.sysPct),
+                    sysLine3 = optText("sysLine3", 36, fallback.sysLine3),
+                    primaryColor = optColor("primaryColor", fallback.primaryColor),
+                    secondaryColor = optColor("secondaryColor", fallback.secondaryColor),
+                    coreColor = optColor("coreColor", fallback.coreColor),
+                    textColor = optColor("textColor", fallback.textColor),
+                    scrimColor = optColor("scrimColor", fallback.scrimColor),
+                    burstStyle = validBurst,
+                    ambientStyle = validAmbient,
+                    exitStyle = validExit,
+                    showSysReadout = optBool("showSysReadout", fallback.showSysReadout),
+                    showGrid = optBool("showGrid", fallback.showGrid),
+                    showSpeedLines = optBool("showSpeedLines", fallback.showSpeedLines),
+                    showParticles = optBool("showParticles", fallback.showParticles),
+                    showCornerHud = optBool("showCornerHud", fallback.showCornerHud),
+                    showScanlines = optBool("showScanlines", fallback.showScanlines),
+                    showGauge = optBool("showGauge", fallback.showGauge),
+                    glitchSlice = optBool("glitchSlice", fallback.glitchSlice),
+                    durationMs = dur,
+                    particleCount = pCount,
+                    ambientOpacity = ambOp,
+                    titleSizeSp = tSize,
+                    shakeStrength = shake,
+                    targetFps = fps,
+                    speedScale = spd,
+                    glowStrength = glow,
+                    scanlineOpacity = scanOp,
+                    scrimOpacity = scrOp,
+                    ringCount = rCnt,
+                    particleSize = pSz,
+                    cornerSizeDp = cSz,
+                    letterSpacing = lSp,
+                    titleOffsetY = offY,
+                    cardFillAlpha = cfA,
+                    cardStrokeAlpha = csA,
+                    customHaptic = optBool("customHaptic", fallback.customHaptic),
+                    showGearAccent = optBool("showGearAccent", fallback.showGearAccent),
+                    gaugeBarCount = gCnt,
+                    bannerEnabled = optBool("bannerEnabled", fallback.bannerEnabled)
+                )
+            }
+
+            val effectsConfig = root.optJSONObject("effects")?.let { fx ->
+                ConsoleEffectsConfig(
+                    perf = parseEffectSpec(fx.optJSONObject("perf"), ModeEffectSpec.defaultPerf()),
+                    eco = parseEffectSpec(fx.optJSONObject("eco"), ModeEffectSpec.defaultEco())
+                )
+            }
+
             if (colorsObj == null && layoutConfig == null && backdropConfig == null &&
-                darkVariant == null && lightVariant == null && baseStyle == null
+                darkVariant == null && lightVariant == null && baseStyle == null && effectsConfig == null
             ) {
                 return null
             }
-            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig, darkVariant, lightVariant)
+            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig, darkVariant, lightVariant, effectsConfig)
         }
 
         fun exportThemeToJson(palette: ConsoleThemePalette, name: String): String {
@@ -1156,7 +1375,7 @@ data class ConsoleThemePalette(
                 put("showVersionBadge", cfg?.showVersionBadge ?: true)
                 cfg?.titleText?.let { put("titleText", it) }
                 cfg?.verBadgeText?.let { put("verBadgeText", it) }
-                put("order", JSONArray(cfg?.order ?: listOf("bookmarks", "tiles", "perf", "pip", "rows", "easter")))
+                put("order", JSONArray(cfg?.order ?: listOf("bookmarks", "tiles", "perf", "power", "eye", "pip", "rows", "easter")))
                 put("hiddenSections", JSONArray(cfg?.hiddenSections?.toList() ?: emptyList<String>()))
             }
             val bd = palette.backdropConfig
@@ -1179,12 +1398,70 @@ data class ConsoleThemePalette(
                 put("bgImageOpacity", (bd?.bgImageOpacity ?: 0.28f).toDouble())
                 put("bgImageScale", bd?.bgImageScale ?: "crop")
             }
+            fun effectSpecToJson(spec: ModeEffectSpec): JSONObject = JSONObject().apply {
+                put("enabled", spec.enabled)
+                put("template", spec.template)
+                if (spec.cardTitle.isNotEmpty()) put("cardTitle", spec.cardTitle)
+                if (spec.cardSubOff.isNotEmpty()) put("cardSubOff", spec.cardSubOff)
+                if (spec.cardSubOn.isNotEmpty()) put("cardSubOn", spec.cardSubOn)
+                if (spec.cardStatusOn.isNotEmpty()) put("cardStatusOn", spec.cardStatusOn)
+                if (spec.cardStatusOff.isNotEmpty()) put("cardStatusOff", spec.cardStatusOff)
+                put("heroTitle", spec.heroTitle)
+                put("heroSubtitle", spec.heroSubtitle)
+                put("sysLine1", spec.sysLine1)
+                put("sysLabel", spec.sysLabel)
+                put("sysPct", spec.sysPct)
+                put("sysLine3", spec.sysLine3)
+                put("primaryColor", formatHexColor(spec.primaryColor))
+                put("secondaryColor", formatHexColor(spec.secondaryColor))
+                put("coreColor", formatHexColor(spec.coreColor))
+                put("textColor", formatHexColor(spec.textColor))
+                put("scrimColor", formatHexColor(spec.scrimColor))
+                put("burstStyle", spec.burstStyle)
+                put("ambientStyle", spec.ambientStyle)
+                put("exitStyle", spec.exitStyle)
+                put("showSysReadout", spec.showSysReadout)
+                put("showGrid", spec.showGrid)
+                put("showSpeedLines", spec.showSpeedLines)
+                put("showParticles", spec.showParticles)
+                put("showCornerHud", spec.showCornerHud)
+                put("showScanlines", spec.showScanlines)
+                put("showGauge", spec.showGauge)
+                put("glitchSlice", spec.glitchSlice)
+                put("durationMs", spec.durationMs)
+                put("particleCount", spec.particleCount)
+                put("ambientOpacity", spec.ambientOpacity.toDouble())
+                put("titleSizeSp", spec.titleSizeSp.toDouble())
+                put("shakeStrength", spec.shakeStrength.toDouble())
+                put("targetFps", spec.targetFps)
+                put("speedScale", spec.speedScale.toDouble())
+                put("glowStrength", spec.glowStrength.toDouble())
+                put("scanlineOpacity", spec.scanlineOpacity.toDouble())
+                put("scrimOpacity", spec.scrimOpacity.toDouble())
+                put("ringCount", spec.ringCount)
+                put("particleSize", spec.particleSize.toDouble())
+                put("cornerSizeDp", spec.cornerSizeDp.toDouble())
+                put("letterSpacing", spec.letterSpacing.toDouble())
+                put("titleOffsetY", spec.titleOffsetY.toDouble())
+                put("cardFillAlpha", spec.cardFillAlpha.toDouble())
+                put("cardStrokeAlpha", spec.cardStrokeAlpha.toDouble())
+                put("customHaptic", spec.customHaptic)
+                put("showGearAccent", spec.showGearAccent)
+                put("gaugeBarCount", spec.gaugeBarCount)
+                put("bannerEnabled", spec.bannerEnabled)
+            }
             return JSONObject().apply {
                 put("name", name)
                 put("baseStyle", palette.style)
                 put("colors", colors)
                 put("layout", layout)
                 put("backdrop", backdrop)
+                palette.effectsConfig?.let { fx ->
+                    put("effects", JSONObject().apply {
+                        put("perf", effectSpecToJson(fx.perf))
+                        put("eco", effectSpecToJson(fx.eco))
+                    })
+                }
             }.toString(2)
         }
 

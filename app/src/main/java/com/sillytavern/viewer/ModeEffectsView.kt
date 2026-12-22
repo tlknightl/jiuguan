@@ -15,6 +15,7 @@ import android.graphics.Shader
 import android.graphics.Typeface
 import android.os.SystemClock
 import android.util.AttributeSet
+import android.view.Choreographer
 import android.view.HapticFeedbackConstants
 import android.view.View
 import android.view.ViewGroup
@@ -27,9 +28,9 @@ import kotlin.math.sin
 
 /**
  * 原生轻量视觉特效与护眼色调配置（纯 Canvas 绘制，点击穿透，不占 WebView 主线程）：
- * - MODE_PERF_RED：进入性能模式时的三段式机甲赤红爆发 + 控制台常驻扫描/流光/HUD/能量条
- * - MODE_ECO_GREEN：进入省电模式时的翠绿静谧涟漪微粒 + 低帧率柔光护栏
- * - EyeCareConfig：零开销纯色滤镜（暖黄 / 纸感 / 柔绿 / 夜柔）
+ * - 使用 [Choreographer] 驱动：targetFps == 0 时满帧跟随屏幕刷新率 (60/90/120Hz+)，
+ *   省电模式默认 30fps 或由外观 JSON `targetFps` 自定义 (10..120)。
+ * - staticOnly == true（防卡顿/减少动态效果）时仅渲染静态配色帧，完全停掉循环动画与爆发过场。
  */
 object ModeFxConstants {
     const val MODE_NONE = 0
@@ -62,21 +63,38 @@ object ModeFxConstants {
         }
     }
 
-    // 统一颜色常量（使用 Color.argb 避开无符号字面量问题）
-    val RED_CORE = Color.argb(255, 255, 84, 112)
-    val RED_BRIGHT = Color.argb(255, 255, 225, 230)
-    val RED_MAIN = Color.argb(255, 239, 68, 68)
-    val RED_SOFT = Color.argb(255, 248, 113, 113)
-    val RED_LIGHT_INK = Color.argb(255, 185, 28, 28)
+    fun withAlpha(color: Int, factor: Float): Int {
+        val a = (factor.coerceIn(0f, 1f) * 255f).toInt().coerceIn(0, 255)
+        return Color.argb(a, Color.red(color), Color.green(color), Color.blue(color))
+    }
 
-    val GREEN_MAIN = Color.argb(255, 16, 185, 129)
-    val GREEN_SOFT = Color.argb(255, 110, 231, 183)
-    val GREEN_DEEP = Color.argb(255, 5, 150, 105)
-    val GREEN_MIST = Color.argb(255, 209, 250, 229)
+    fun withAlphaInt(color: Int, alpha: Int): Int {
+        return Color.argb(alpha.coerceIn(0, 255), Color.red(color), Color.green(color), Color.blue(color))
+    }
+
+    fun darken(color: Int, factor: Float): Int {
+        val f = factor.coerceIn(0f, 1f)
+        return Color.argb(
+            255,
+            (Color.red(color) * f).toInt().coerceIn(0, 255),
+            (Color.green(color) * f).toInt().coerceIn(0, 255),
+            (Color.blue(color) * f).toInt().coerceIn(0, 255)
+        )
+    }
+
+    fun lighten(color: Int, ratio: Float): Int {
+        val r = ratio.coerceIn(0f, 1f)
+        return Color.argb(
+            255,
+            (Color.red(color) + (255 - Color.red(color)) * r).toInt().coerceIn(0, 255),
+            (Color.green(color) + (255 - Color.green(color)) * r).toInt().coerceIn(0, 255),
+            (Color.blue(color) + (255 - Color.blue(color)) * r).toInt().coerceIn(0, 255)
+        )
+    }
 }
 
 /**
- * 标题栏旁的迷你斜切能量条（性能模式赤红流水灯 / 省电模式静谧绿呼吸点）。
+ * 标题栏旁的迷你能量指示器（支持 `targetFps` 满帧 VSYNC 或限帧、`staticOnly` 静态常亮、`gaugeBarCount` 格数自定义）。
  */
 class ConsoleGaugeView @JvmOverloads constructor(
     context: Context,
@@ -84,18 +102,32 @@ class ConsoleGaugeView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    private var mode = ModeFxConstants.MODE_NONE
+    private var activeSpec: ModeEffectSpec? = null
     private var isDark = true
+    private var staticOnly = false
     private var running = false
+    private var lastFrameNs = 0L
     private val density = resources.displayMetrics.density
     private val barPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val barPath = Path()
-    private val tickRunnable = object : Runnable {
-        override fun run() {
-            if (!running || !isAttachedToWindow || visibility != VISIBLE) return
-            invalidate()
-            val interval = if (mode == ModeFxConstants.MODE_ECO_GREEN) 95L else 33L
-            postDelayed(this, interval)
+
+    private fun isBarGauge(spec: ModeEffectSpec): Boolean =
+        spec.burstStyle == "mech" || spec.burstStyle == "pixel" || spec.ambientStyle == "scan" || spec.ambientStyle == "rain"
+
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val spec = activeSpec ?: run { running = false; return }
+            if (!running || staticOnly || !isAttachedToWindow || visibility != VISIBLE) {
+                running = false
+                return
+            }
+            val fps = spec.targetFps
+            val minIntervalNs = if (fps <= 0) 0L else (1_000_000_000L / fps.coerceIn(10, 120))
+            if (minIntervalNs == 0L || lastFrameNs == 0L || frameTimeNanos - lastFrameNs >= minIntervalNs) {
+                lastFrameNs = frameTimeNanos
+                invalidate()
+            }
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -105,41 +137,48 @@ class ConsoleGaugeView @JvmOverloads constructor(
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
     }
 
-    fun setState(newMode: Int, dark: Boolean) {
-        val changed = mode != newMode || isDark != dark
-        mode = newMode
+    fun setSpec(spec: ModeEffectSpec?, dark: Boolean, isStaticOnly: Boolean = false) {
+        val prev = activeSpec
+        activeSpec = spec
         isDark = dark
-        if (newMode == ModeFxConstants.MODE_NONE) {
+        staticOnly = isStaticOnly
+        if (spec == null || !spec.enabled || !spec.showGauge || spec.ambientStyle == "none") {
             stop()
             visibility = GONE
             return
         }
+        val changed = prev?.template != spec.template ||
+            prev?.burstStyle != spec.burstStyle ||
+            prev?.ambientStyle != spec.ambientStyle ||
+            prev?.gaugeBarCount != spec.gaugeBarCount
         visibility = VISIBLE
-        if (changed) {
-            requestLayout()
-        }
-        if (isAttachedToWindow && (!running || changed)) {
+        if (changed) requestLayout()
+        if (staticOnly) {
+            stop()
+        } else if (isAttachedToWindow && !running) {
             start()
         }
         invalidate()
     }
 
     fun start() {
-        if (mode == ModeFxConstants.MODE_NONE || !isAttachedToWindow) return
+        val spec = activeSpec ?: return
+        if (staticOnly || !spec.enabled || !spec.showGauge || spec.ambientStyle == "none" || !isAttachedToWindow) return
         if (running) return
         running = true
-        removeCallbacks(tickRunnable)
-        post(tickRunnable)
+        lastFrameNs = 0L
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     fun stop() {
         running = false
-        removeCallbacks(tickRunnable)
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (mode != ModeFxConstants.MODE_NONE && visibility == VISIBLE) start()
+        if (!staticOnly && activeSpec != null && visibility == VISIBLE) start()
     }
 
     override fun onDetachedFromWindow() {
@@ -148,37 +187,46 @@ class ConsoleGaugeView @JvmOverloads constructor(
     }
 
     override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
-        val w = if (mode == ModeFxConstants.MODE_ECO_GREEN) (22f * density).toInt() else (36f * density).toInt()
+        val spec = activeSpec
+        val count = (spec?.gaugeBarCount ?: 6).coerceIn(3, 10)
+        val w = if (spec != null && isBarGauge(spec)) {
+            ((count * 5.4f + 4f) * density).toInt()
+        } else {
+            ((min(count, 5) * 6.5f + 4f) * density).toInt()
+        }
         val h = (14f * density).toInt()
         setMeasuredDimension(resolveSize(w, widthMeasureSpec), resolveSize(h, heightMeasureSpec))
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (mode == ModeFxConstants.MODE_NONE) return
-        val now = SystemClock.uptimeMillis()
+        val spec = activeSpec ?: return
+        val spd = spec.speedScale.coerceIn(0.3f, 3.0f)
+        val scaledNow = (SystemClock.uptimeMillis() * spd).toLong()
         val cy = height * 0.5f
+        val baseColor = if (isDark) spec.primaryColor else ModeFxConstants.darken(spec.primaryColor, 0.78f)
+        val op = spec.ambientOpacity.coerceIn(0.15f, 1.3f)
+        val count = spec.gaugeBarCount.coerceIn(3, 10)
 
-        if (mode == ModeFxConstants.MODE_PERF_RED) {
-            val count = 6
+        if (isBarGauge(spec)) {
             val bw = 3.2f * density
             val gap = 2.2f * density
-            val skew = 2.2f * density
+            val skew = if (spec.burstStyle == "pixel") 0f else 2.2f * density
             val bh = 9f * density
             val top = cy - bh * 0.5f
-            val baseColor = if (isDark) ModeFxConstants.RED_CORE else ModeFxConstants.RED_LIGHT_INK
             val startX = 2f * density
             for (i in 0 until count) {
-                val phase = ((now - i * 130L) % 2600L + 2600L) % 2600L / 2600f
-                val alphaFactor = when {
-                    phase < 0.08f -> 0.22f + 0.78f * (phase / 0.08f)
-                    phase < 0.30f -> 1f - 0.45f * ((phase - 0.08f) / 0.22f)
-                    else -> (0.55f - 0.33f * ((phase - 0.30f) / 0.70f)).coerceAtLeast(0.22f)
+                val alphaFactor = if (staticOnly) {
+                    0.78f * op
+                } else {
+                    val phase = ((scaledNow - i * 130L) % 2600L + 2600L) % 2600L / 2600f
+                    when {
+                        phase < 0.08f -> 0.22f + 0.78f * (phase / 0.08f)
+                        phase < 0.30f -> 1f - 0.45f * ((phase - 0.08f) / 0.22f)
+                        else -> (0.55f - 0.33f * ((phase - 0.30f) / 0.70f)).coerceAtLeast(0.22f)
+                    } * op
                 }
-                barPaint.color = Color.argb(
-                    (alphaFactor * 255f).toInt().coerceIn(0, 255),
-                    Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)
-                )
+                barPaint.color = ModeFxConstants.withAlpha(baseColor, alphaFactor)
                 val x = startX + i * (bw + gap)
                 barPath.reset()
                 barPath.moveTo(x + skew, top)
@@ -188,19 +236,15 @@ class ConsoleGaugeView @JvmOverloads constructor(
                 barPath.close()
                 canvas.drawPath(barPath, barPaint)
             }
-        } else if (mode == ModeFxConstants.MODE_ECO_GREEN) {
-            // 静谧绿：3 颗极慢呼吸的小光点
-            val baseColor = if (isDark) ModeFxConstants.GREEN_SOFT else ModeFxConstants.GREEN_DEEP
+        } else {
+            val dots = min(count, 5)
             val r = 2.1f * density
             val gap = 6.5f * density
             val startX = 4f * density
-            for (i in 0 until 3) {
-                val wave = (sin(((now - i * 550L) / 4200.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
-                val alpha = (0.28f + 0.62f * wave) * 255f
-                barPaint.color = Color.argb(
-                    alpha.toInt().coerceIn(0, 255),
-                    Color.red(baseColor), Color.green(baseColor), Color.blue(baseColor)
-                )
+            val dotColor = if (isDark) spec.secondaryColor else ModeFxConstants.darken(spec.primaryColor, 0.75f)
+            for (i in 0 until dots) {
+                val wave = if (staticOnly) 0.7f else (sin(((scaledNow - i * 550L) / 4200.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
+                barPaint.color = ModeFxConstants.withAlpha(dotColor, (0.28f + 0.62f * wave) * op)
                 canvas.drawCircle(startX + i * gap, cy, r * (0.85f + 0.2f * wave), barPaint)
             }
         }
@@ -208,9 +252,7 @@ class ConsoleGaugeView @JvmOverloads constructor(
 }
 
 /**
- * 控制台底部卡片常驻氛围特效层（纯点击穿透、裁切到顶部圆角）：
- * - 性能模式：细密 CRT 赤红横纹 + 6.2s 扫光带 + 左右上升流光轨道与粒子 + 四角 HUD 呼吸角标
- * - 省电模式：超低帧率 (~12fps) 静谧翠绿顶部柔雾呼吸 + 纤细圆角护角 + 极缓上浮露珠光点
+ * 控制台底部卡片常驻氛围层（Choreographer 满帧或限帧驱动；`staticOnly` 时零循环动画仅画静帧）。
  */
 class ConsoleAmbientFxView @JvmOverloads constructor(
     context: Context,
@@ -218,10 +260,12 @@ class ConsoleAmbientFxView @JvmOverloads constructor(
     defStyleAttr: Int = 0
 ) : View(context, attrs, defStyleAttr) {
 
-    private var mode = ModeFxConstants.MODE_NONE
+    private var activeSpec: ModeEffectSpec? = null
     private var isDark = true
+    private var staticOnly = false
     private var topRadiusPx = 0f
     private var running = false
+    private var lastFrameNs = 0L
     private val density = resources.displayMetrics.density
 
     private val clipPath = Path()
@@ -229,40 +273,39 @@ class ConsoleAmbientFxView @JvmOverloads constructor(
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val scanlinePaint = Paint().apply { style = Paint.Style.FILL }
+    private val ovalRect = RectF()
 
-    private var cachedW = 0
-    private var cachedH = 0
-    private var cachedMode = -1
+    private var cachedKey = ""
     private var scanBeamShader: Shader? = null
     private var sideBeamShader: Shader? = null
-    private var ecoMistShader: Shader? = null
+    private var mistShader: Shader? = null
 
-    private data class SideParticle(val delayMs: Long, val durMs: Long, val dxDp: Float, val dyRatio: Float, val side: Int)
-    private data class EcoMote(val xRatio: Float, val delayMs: Long, val durMs: Long, val radiusDp: Float, val swayDp: Float)
+    private data class FloatSeed(val xRatio: Float, val delayMs: Long, val durMs: Long, val sizeDp: Float, val swayDp: Float, val side: Int)
 
-    private val redSideParticles = listOf(
-        SideParticle(600L, 7400L, 5f, 0.72f, 0),
-        SideParticle(2800L, 6800L, 7f, 0.62f, 0),
-        SideParticle(4900L, 7900L, 4f, 0.80f, 0),
-        SideParticle(1100L, 7300L, -5f, 0.70f, 1),
-        SideParticle(3400L, 6700L, -7f, 0.60f, 1),
-        SideParticle(5400L, 7800L, -4f, 0.78f, 1)
-    )
+    private val seeds = List(24) { idx ->
+        val xr = ((idx * 37 + 11) % 94 + 3) / 100f
+        val dly = (idx * 733L) % 9000L
+        val dur = 6400L + (idx * 571L) % 5800L
+        val sz = 1.6f + (idx % 4) * 0.55f
+        val sw = 5f + (idx % 5) * 2.2f
+        val side = idx and 1
+        FloatSeed(xr, dly, dur, sz, sw, side)
+    }
 
-    private val ecoMotes = listOf(
-        EcoMote(0.14f, 0L, 9500L, 2.2f, 8f),
-        EcoMote(0.32f, 2400L, 11200L, 1.8f, 6f),
-        EcoMote(0.68f, 1100L, 10200L, 2.0f, 9f),
-        EcoMote(0.86f, 4300L, 12000L, 1.6f, 7f)
-    )
-
-    private val frameRunnable = object : Runnable {
-        override fun run() {
-            if (!running || !isAttachedToWindow || visibility != VISIBLE) return
-            invalidate()
-            // 性能模式维持流畅扫光 (~30fps 省 GPU 又不卡顿)；省电模式大幅降频至 ~12fps
-            val delay = if (mode == ModeFxConstants.MODE_ECO_GREEN) 84L else 32L
-            postDelayed(this, delay)
+    private val frameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            val spec = activeSpec ?: run { running = false; return }
+            if (!running || staticOnly || !isAttachedToWindow || visibility != VISIBLE) {
+                running = false
+                return
+            }
+            val fps = spec.targetFps
+            val minIntervalNs = if (fps <= 0) 0L else (1_000_000_000L / fps.coerceIn(10, 120))
+            if (minIntervalNs == 0L || lastFrameNs == 0L || frameTimeNanos - lastFrameNs >= minIntervalNs) {
+                lastFrameNs = frameTimeNanos
+                invalidate()
+            }
+            Choreographer.getInstance().postFrameCallback(this)
         }
     }
 
@@ -278,40 +321,44 @@ class ConsoleAmbientFxView @JvmOverloads constructor(
         updateClipPath(width, height)
     }
 
-    fun setState(newMode: Int, dark: Boolean) {
-        val changed = mode != newMode || isDark != dark
-        mode = newMode
+    fun setSpec(spec: ModeEffectSpec?, dark: Boolean, isStaticOnly: Boolean = false) {
+        activeSpec = spec
         isDark = dark
-        cachedMode = -1
-        if (newMode == ModeFxConstants.MODE_NONE) {
+        staticOnly = isStaticOnly
+        cachedKey = ""
+        if (spec == null || !spec.enabled || spec.ambientStyle == "none") {
             stop()
             visibility = GONE
             return
         }
         visibility = VISIBLE
-        if (changed) {
-            rebuildShaders(width, height)
+        rebuildShaders(width, height)
+        if (staticOnly) {
+            stop()
+        } else if (isAttachedToWindow && !running) {
+            start()
         }
-        if (isAttachedToWindow) start()
         invalidate()
     }
 
     fun start() {
-        if (mode == ModeFxConstants.MODE_NONE || !isAttachedToWindow) return
+        val spec = activeSpec ?: return
+        if (staticOnly || !spec.enabled || spec.ambientStyle == "none" || !isAttachedToWindow) return
         if (running) return
         running = true
-        removeCallbacks(frameRunnable)
-        post(frameRunnable)
+        lastFrameNs = 0L
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
+        Choreographer.getInstance().postFrameCallback(frameCallback)
     }
 
     fun stop() {
         running = false
-        removeCallbacks(frameRunnable)
+        Choreographer.getInstance().removeFrameCallback(frameCallback)
     }
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        if (mode != ModeFxConstants.MODE_NONE && visibility == VISIBLE) start()
+        if (!staticOnly && activeSpec != null && visibility == VISIBLE) start()
     }
 
     override fun onDetachedFromWindow() {
@@ -338,246 +385,327 @@ class ConsoleAmbientFxView @JvmOverloads constructor(
     }
 
     private fun rebuildShaders(w: Int, h: Int) {
+        val spec = activeSpec ?: return
         if (w <= 0 || h <= 0) return
-        cachedW = w
-        cachedH = h
-        cachedMode = mode
-        if (mode == ModeFxConstants.MODE_PERF_RED) {
-            val beamH = (h * 0.22f).coerceAtLeast(48f * density)
-            val tailAlpha = if (isDark) 32 else 16
-            val edgeAlpha = if (isDark) 128 else 72
-            scanBeamShader = LinearGradient(
-                0f, 0f, 0f, beamH,
-                intArrayOf(
-                    Color.argb(0, 239, 68, 68),
-                    Color.argb(tailAlpha, 239, 68, 68),
-                    Color.argb(edgeAlpha, 255, 130, 140),
-                    Color.argb(0, 255, 225, 230)
-                ),
-                floatArrayOf(0f, 0.7f, 0.96f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            val sideH = (h * 0.34f).coerceAtLeast(80f * density)
-            sideBeamShader = LinearGradient(
-                0f, sideH, 0f, 0f,
-                intArrayOf(
-                    Color.argb(0, 255, 84, 112),
-                    Color.argb(if (isDark) 210 else 140, 255, 84, 112),
-                    Color.argb(if (isDark) 245 else 185, 255, 225, 230),
-                    Color.argb(0, 255, 225, 230)
-                ),
-                floatArrayOf(0f, 0.65f, 0.95f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            ecoMistShader = null
-        } else if (mode == ModeFxConstants.MODE_ECO_GREEN) {
-            val mistH = (h * 0.32f).coerceAtLeast(90f * density)
-            ecoMistShader = LinearGradient(
-                0f, 0f, 0f, mistH,
-                intArrayOf(
-                    Color.argb(if (isDark) 38 else 30, 16, 185, 129),
-                    Color.argb(if (isDark) 14 else 12, 110, 231, 183),
-                    Color.argb(0, 16, 185, 129)
-                ),
-                floatArrayOf(0f, 0.45f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            scanBeamShader = null
-            sideBeamShader = null
-        }
+        val key = "${w}x${h}_${spec.ambientStyle}_${spec.primaryColor}_${spec.secondaryColor}_${spec.coreColor}_${spec.glowStrength}_$isDark"
+        if (key == cachedKey) return
+        cachedKey = key
+
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        val p = spec.primaryColor
+        val s = spec.secondaryColor
+        val c = spec.coreColor
+        val beamH = (h * 0.22f).coerceAtLeast(48f * density)
+        scanBeamShader = LinearGradient(
+            0f, 0f, 0f, beamH,
+            intArrayOf(
+                ModeFxConstants.withAlphaInt(s, 0),
+                ModeFxConstants.withAlphaInt(s, ((if (isDark) 34 else 16) * glow).toInt()),
+                ModeFxConstants.withAlphaInt(p, ((if (isDark) 136 else 78) * glow).toInt()),
+                ModeFxConstants.withAlphaInt(c, 0)
+            ),
+            floatArrayOf(0f, 0.7f, 0.96f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        val sideH = (h * 0.34f).coerceAtLeast(80f * density)
+        sideBeamShader = LinearGradient(
+            0f, sideH, 0f, 0f,
+            intArrayOf(
+                ModeFxConstants.withAlphaInt(p, 0),
+                ModeFxConstants.withAlphaInt(p, ((if (isDark) 210 else 140) * glow).toInt()),
+                ModeFxConstants.withAlphaInt(c, ((if (isDark) 245 else 185) * glow).toInt()),
+                ModeFxConstants.withAlphaInt(c, 0)
+            ),
+            floatArrayOf(0f, 0.65f, 0.95f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        val mistH = (h * 0.34f).coerceAtLeast(90f * density)
+        mistShader = LinearGradient(
+            0f, 0f, 0f, mistH,
+            intArrayOf(
+                ModeFxConstants.withAlphaInt(p, ((if (isDark) 42 else 30) * glow).toInt()),
+                ModeFxConstants.withAlphaInt(s, ((if (isDark) 14 else 12) * glow).toInt()),
+                ModeFxConstants.withAlphaInt(p, 0)
+            ),
+            floatArrayOf(0f, 0.48f, 1f),
+            Shader.TileMode.CLAMP
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
-        if (mode == ModeFxConstants.MODE_NONE || width <= 0 || height <= 0) return
-        if (cachedMode != mode || cachedW != width || cachedH != height) {
-            rebuildShaders(width, height)
-        }
-        val now = SystemClock.uptimeMillis()
+        val spec = activeSpec ?: return
+        if (!spec.enabled || spec.ambientStyle == "none" || width <= 0 || height <= 0) return
+        rebuildShaders(width, height)
+
+        val spd = spec.speedScale.coerceIn(0.3f, 3.0f)
+        val now = (SystemClock.uptimeMillis() * spd).toLong()
         val w = width.toFloat()
         val h = height.toFloat()
+        val op = spec.ambientOpacity.coerceIn(0.1f, 1.5f)
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        val pSz = spec.particleSize.coerceIn(0.4f, 2.5f)
+        val pColor = spec.primaryColor
+        val sColor = spec.secondaryColor
+        val cColor = spec.coreColor
 
         val save = canvas.save()
         canvas.clipPath(clipPath)
 
-        if (mode == ModeFxConstants.MODE_PERF_RED) {
-            drawPerfRedAmbient(canvas, w, h, now)
-        } else if (mode == ModeFxConstants.MODE_ECO_GREEN) {
-            drawEcoGreenAmbient(canvas, w, h, now)
+        // 可选 CRT 横纹（独立开关 + 浓度滑块）
+        if (spec.showScanlines && spec.scanlineOpacity > 0.01f) {
+            val step = (4f * density).coerceAtLeast(4f)
+            val a = ((if (isDark) 13 else 8) * op * spec.scanlineOpacity).toInt().coerceIn(0, 90)
+            scanlinePaint.color = ModeFxConstants.withAlphaInt(sColor, a)
+            var y = 0f
+            while (y < h) {
+                canvas.drawRect(0f, y, w, y + density, scanlinePaint)
+                y += step
+            }
+        }
+
+        // 防卡顿静态模式：只画静止边框/柔雾/角标，不画运动扫描线与粒子
+        if (staticOnly) {
+            strokePaint.color = ModeFxConstants.withAlphaInt(pColor, ((if (isDark) 128 else 102) * op * glow).toInt())
+            strokePaint.strokeWidth = 1.6f * density
+            canvas.drawPath(clipPath, strokePaint)
+            if (spec.ambientStyle == "mist" && mistShader != null) {
+                val mistH = (h * 0.30f).coerceAtLeast(80f * density)
+                fillPaint.shader = mistShader
+                fillPaint.alpha = (160 * op).toInt().coerceIn(0, 255)
+                canvas.drawRect(0f, 0f, w, mistH, fillPaint)
+                fillPaint.shader = null
+                fillPaint.alpha = 255
+            }
+            if (spec.showCornerHud) {
+                val hudColor = if (isDark) sColor else ModeFxConstants.darken(pColor, 0.78f)
+                strokePaint.color = ModeFxConstants.withAlpha(hudColor, 0.65f * op)
+                strokePaint.strokeWidth = if (spec.burstStyle == "mech" || spec.burstStyle == "pixel") 2f * density else 1.4f * density
+                drawCornerBrackets(canvas, w, h, 8f * density, spec.cornerSizeDp * density, strokePaint)
+            }
+            canvas.restoreToCount(save)
+            return
+        }
+
+        when (spec.ambientStyle) {
+            "scan" -> {
+                strokePaint.color = ModeFxConstants.withAlphaInt(sColor, ((if (isDark) 138 else 110) * op * glow).toInt())
+                strokePaint.strokeWidth = 1.6f * density
+                canvas.drawPath(clipPath, strokePaint)
+
+                val scanP = (now % 6200L) / 6200f
+                if (scanP < 0.355f && scanBeamShader != null) {
+                    val beamH = (h * 0.22f).coerceAtLeast(48f * density)
+                    val dy = -beamH + (h + beamH * 1.15f) * (scanP / 0.355f)
+                    val s = canvas.save()
+                    canvas.translate(0f, dy)
+                    fillPaint.shader = scanBeamShader
+                    fillPaint.alpha = (255 * op).toInt().coerceIn(0, 255)
+                    canvas.drawRect(0f, 0f, w, beamH, fillPaint)
+                    fillPaint.shader = null
+                    fillPaint.alpha = 255
+                    canvas.restoreToCount(s)
+                }
+
+                val railInset = 2.5f * density
+                val dashH = 14f * density
+                val dashGap = 12f * density
+                fillPaint.shader = null
+                fillPaint.color = ModeFxConstants.withAlphaInt(sColor, ((if (isDark) 78 else 56) * op).toInt())
+                var ry = 16f * density
+                while (ry < h - 8f * density) {
+                    canvas.drawRect(railInset, ry, railInset + 1.5f * density, ry + dashH, fillPaint)
+                    canvas.drawRect(w - railInset - 1.5f * density, ry, w - railInset, ry + dashH, fillPaint)
+                    ry += dashH + dashGap
+                }
+
+                val flowP = (now % 8000L) / 8000f
+                if (flowP < 0.78f && sideBeamShader != null) {
+                    val sideH = (h * 0.34f).coerceAtLeast(80f * density)
+                    val beamAlpha = when {
+                        flowP < 0.10f -> flowP / 0.10f
+                        flowP < 0.62f -> 1f
+                        else -> (0.78f - flowP) / 0.16f
+                    }.coerceIn(0f, 1f) * op
+                    val by = h - (h + sideH) * (flowP / 0.78f)
+                    val sb = canvas.save()
+                    canvas.translate(0f, by)
+                    fillPaint.shader = sideBeamShader
+                    fillPaint.alpha = (beamAlpha * 255f).toInt().coerceIn(0, 255)
+                    canvas.drawRect(railInset - 0.5f * density, 0f, railInset + 2.2f * density, sideH, fillPaint)
+                    canvas.drawRect(w - railInset - 2.2f * density, 0f, w - railInset + 0.5f * density, sideH, fillPaint)
+                    fillPaint.shader = null
+                    fillPaint.alpha = 255
+                    canvas.restoreToCount(sb)
+                }
+
+                if (spec.showParticles) {
+                    val cnt = min(12, (spec.particleCount * 0.5f).toInt().coerceAtLeast(4))
+                    for (i in 0 until cnt) {
+                        val sd = seeds[i]
+                        val t = ((now + sd.delayMs) % sd.durMs).toFloat() / sd.durMs.toFloat()
+                        val alpha = (if (t < 0.15f) t / 0.15f else 1f - (t - 0.15f) / 0.85f).coerceIn(0f, 1f) * op
+                        val baseX = if (sd.side == 0) railInset + 2f * density else w - railInset - 2f * density
+                        val dir = if (sd.side == 0) 1f else -1f
+                        val px = baseX + dir * sd.swayDp * 0.6f * density * t
+                        val py = h - h * 0.74f * t
+                        val pr = (1.5f + 0.8f * (1f - t)) * density * pSz
+                        fillPaint.color = ModeFxConstants.withAlpha(pColor, alpha * 0.85f)
+                        canvas.drawCircle(px, py, pr, fillPaint)
+                        fillPaint.color = ModeFxConstants.withAlpha(cColor, alpha * 0.92f)
+                        canvas.drawCircle(px, py, pr * 0.45f, fillPaint)
+                    }
+                }
+            }
+
+            "mist" -> {
+                val breath = (sin((now / 6400.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
+                if (mistShader != null) {
+                    val mistH = (h * 0.34f).coerceAtLeast(90f * density)
+                    fillPaint.shader = mistShader
+                    fillPaint.alpha = ((0.45f + 0.55f * breath) * 255f * op).toInt().coerceIn(0, 255)
+                    canvas.drawRect(0f, 0f, w, mistH, fillPaint)
+                    fillPaint.shader = null
+                    fillPaint.alpha = 255
+                }
+                strokePaint.color = ModeFxConstants.withAlphaInt(pColor, (((if (isDark) 90 else 72) + 36 * breath) * op * glow).toInt())
+                strokePaint.strokeWidth = 1.3f * density
+                canvas.drawPath(clipPath, strokePaint)
+
+                if (spec.showParticles) {
+                    val cnt = min(14, spec.particleCount.coerceAtLeast(4))
+                    for (i in 0 until cnt) {
+                        val sd = seeds[i]
+                        val t = ((now + sd.delayMs) % (sd.durMs + 2200L)).toFloat() / (sd.durMs + 2200L).toFloat()
+                        val a = sin(t * PI).toFloat().coerceIn(0f, 1f) * op
+                        val px = w * sd.xRatio + sin(t * 2.0 * PI).toFloat() * sd.swayDp * density
+                        val py = h * (0.94f - 0.80f * t)
+                        val r = sd.sizeDp * density * pSz
+                        fillPaint.color = ModeFxConstants.withAlpha(sColor, a * (if (isDark) 0.38f else 0.28f))
+                        canvas.drawCircle(px, py, r * 1.9f, fillPaint)
+                        fillPaint.color = ModeFxConstants.withAlpha(cColor, a * (if (isDark) 0.62f else 0.48f))
+                        canvas.drawCircle(px, py, r * 0.72f, fillPaint)
+                    }
+                }
+            }
+
+            "snow" -> {
+                strokePaint.color = ModeFxConstants.withAlphaInt(sColor, ((if (isDark) 115 else 95) * op * glow).toInt())
+                strokePaint.strokeWidth = 1.5f * density
+                canvas.drawPath(clipPath, strokePaint)
+                if (spec.showParticles) {
+                    val isPixel = spec.burstStyle == "pixel"
+                    val cnt = min(22, spec.particleCount.coerceAtLeast(6))
+                    for (i in 0 until cnt) {
+                        val sd = seeds[i % seeds.size]
+                        val t = ((now + sd.delayMs) % sd.durMs).toFloat() / sd.durMs.toFloat()
+                        val a = sin(t * PI).toFloat().coerceIn(0f, 1f) * op
+                        val px = w * sd.xRatio + sin(t * 2.0 * PI + i).toFloat() * sd.swayDp * density
+                        val py = h * (0.02f + 0.96f * t)
+                        val r = (if (isPixel) sd.sizeDp * 1.25f else sd.sizeDp) * density * pSz
+                        fillPaint.color = ModeFxConstants.withAlpha(cColor, a * (if (isDark) 0.78f else 0.62f))
+                        if (isPixel) canvas.drawRect(px - r, py - r, px + r, py + r, fillPaint)
+                        else canvas.drawCircle(px, py, r, fillPaint)
+                    }
+                }
+            }
+
+            "rain" -> {
+                strokePaint.color = ModeFxConstants.withAlphaInt(pColor, ((if (isDark) 122 else 95) * op * glow).toInt())
+                strokePaint.strokeWidth = 1.4f * density
+                canvas.drawPath(clipPath, strokePaint)
+                if (spec.showParticles) {
+                    val cnt = min(20, spec.particleCount.coerceAtLeast(6))
+                    for (i in 0 until cnt) {
+                        val sd = seeds[i % seeds.size]
+                        val dur = (2200L + (i * 313L) % 1800L)
+                        val t = ((now + sd.delayMs) % dur).toFloat() / dur.toFloat()
+                        val a = sin(t * PI).toFloat().coerceIn(0f, 1f) * op
+                        val px = w * sd.xRatio
+                        val len = (18f + (i % 4) * 9f) * density * pSz
+                        val py = -len + (h + len * 1.4f) * t
+                        strokePaint.strokeWidth = 1.2f * density
+                        strokePaint.color = ModeFxConstants.withAlpha(if (i % 3 == 0) cColor else pColor, a * 0.55f)
+                        canvas.drawLine(px, py, px, py + len, strokePaint)
+                    }
+                }
+            }
+
+            "petals" -> {
+                if (mistShader != null) {
+                    val mistH = (h * 0.25f).coerceAtLeast(70f * density)
+                    fillPaint.shader = mistShader
+                    fillPaint.alpha = (130 * op).toInt().coerceIn(0, 255)
+                    canvas.drawRect(0f, 0f, w, mistH, fillPaint)
+                    fillPaint.shader = null
+                    fillPaint.alpha = 255
+                }
+                strokePaint.color = ModeFxConstants.withAlphaInt(sColor, ((if (isDark) 96 else 80) * op * glow).toInt())
+                strokePaint.strokeWidth = 1.3f * density
+                canvas.drawPath(clipPath, strokePaint)
+                if (spec.showParticles) {
+                    val cnt = min(16, spec.particleCount.coerceAtLeast(5))
+                    for (i in 0 until cnt) {
+                        val sd = seeds[i % seeds.size]
+                        val dur = sd.durMs + 1400L
+                        val t = ((now + sd.delayMs) % dur).toFloat() / dur.toFloat()
+                        val a = sin(t * PI).toFloat().coerceIn(0f, 1f) * op
+                        val px = (w * sd.xRatio + t * 44f * density + sin(t * 2.5 * PI + i).toFloat() * 14f * density) % w
+                        val py = h * (0.01f + 0.98f * t)
+                        val rot = (t * 240f + i * 37f)
+                        val pr = (sd.sizeDp + 1.5f) * density * pSz
+                        val ps = canvas.save()
+                        canvas.translate(px, py)
+                        canvas.rotate(rot)
+                        ovalRect.set(-pr * 1.4f, -pr * 0.72f, pr * 1.4f, pr * 0.72f)
+                        fillPaint.color = ModeFxConstants.withAlpha(if (i % 2 == 0) pColor else sColor, a * (if (isDark) 0.56f else 0.44f))
+                        canvas.drawOval(ovalRect, fillPaint)
+                        canvas.restoreToCount(ps)
+                    }
+                }
+            }
+
+            "pulse_border" -> {
+                val breath = (sin((now / 3800.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
+                strokePaint.color = ModeFxConstants.withAlpha(pColor, (0.28f + 0.52f * breath) * op * glow)
+                strokePaint.strokeWidth = 1.8f * density
+                canvas.drawPath(clipPath, strokePaint)
+                strokePaint.color = ModeFxConstants.withAlpha(sColor, (0.10f + 0.20f * breath) * op * glow)
+                strokePaint.strokeWidth = 6f * density
+                canvas.drawPath(clipPath, strokePaint)
+            }
+        }
+
+        if (spec.showCornerHud) {
+            val breath = (sin((now / 3400.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
+            val hudColor = if (isDark) sColor else ModeFxConstants.darken(pColor, 0.78f)
+            strokePaint.color = ModeFxConstants.withAlpha(hudColor, (0.30f + 0.52f * breath) * op)
+            strokePaint.strokeWidth = if (spec.burstStyle == "mech" || spec.burstStyle == "pixel") 2f * density else 1.4f * density
+            drawCornerBrackets(canvas, w, h, 8f * density, spec.cornerSizeDp * density, strokePaint)
         }
 
         canvas.restoreToCount(save)
     }
 
-    private fun drawPerfRedAmbient(canvas: Canvas, w: Float, h: Float, now: Long) {
-        // 1. 极细 CRT 赤红横纹（浅色底大幅降低不透明度保持通透）
-        val step = (4f * density).coerceAtLeast(4f)
-        scanlinePaint.color = if (isDark) Color.argb(13, 239, 68, 68) else Color.argb(8, 220, 38, 38)
-        var y = 0f
-        while (y < h) {
-            canvas.drawRect(0f, y, w, y + density, scanlinePaint)
-            y += step
-        }
-
-        // 2. 顶部红色发光描边 + 四边微弱内红晕
-        strokePaint.color = Color.argb(if (isDark) 135 else 110, 239, 68, 68)
-        strokePaint.strokeWidth = 1.6f * density
-        canvas.drawPath(clipPath, strokePaint)
-
-        // 3. 扫光带（6.2s 周期：前 2.2s 从上往下扫过，后 4.0s 静默休息）
-        val scanP = (now % 6200L) / 6200f
-        if (scanP < 0.355f && scanBeamShader != null) {
-            val beamH = (h * 0.22f).coerceAtLeast(48f * density)
-            val norm = scanP / 0.355f
-            val dy = -beamH + (h + beamH * 1.15f) * norm
-            val s = canvas.save()
-            canvas.translate(0f, dy)
-            fillPaint.shader = scanBeamShader
-            fillPaint.alpha = 255
-            canvas.drawRect(0f, 0f, w, beamH, fillPaint)
-            fillPaint.shader = null
-            canvas.restoreToCount(s)
-        }
-
-        // 4. 左右上升 GN 风格流光轨道 + 稀疏粒子
-        val railInset = 2.5f * density
-        val dashH = 14f * density
-        val dashGap = 12f * density
-        fillPaint.shader = null
-        fillPaint.color = Color.argb(if (isDark) 78 else 56, 239, 68, 68)
-        var ry = 16f * density
-        while (ry < h - 8f * density) {
-            canvas.drawRect(railInset, ry, railInset + 1.5f * density, ry + dashH, fillPaint)
-            canvas.drawRect(w - railInset - 1.5f * density, ry, w - railInset, ry + dashH, fillPaint)
-            ry += dashH + dashGap
-        }
-
-        val flowP = (now % 8000L) / 8000f
-        if (flowP < 0.78f && sideBeamShader != null) {
-            val sideH = (h * 0.34f).coerceAtLeast(80f * density)
-            val moveNorm = flowP / 0.78f
-            val beamAlpha = when {
-                flowP < 0.10f -> flowP / 0.10f
-                flowP < 0.62f -> 1f
-                else -> (0.78f - flowP) / 0.16f
-            }.coerceIn(0f, 1f)
-            val by = h - (h + sideH) * moveNorm
-            val sb = canvas.save()
-            canvas.translate(0f, by)
-            fillPaint.shader = sideBeamShader
-            fillPaint.alpha = (beamAlpha * 255f).toInt()
-            canvas.drawRect(railInset - 0.5f * density, 0f, railInset + 2.2f * density, sideH, fillPaint)
-            canvas.drawRect(w - railInset - 2.2f * density, 0f, w - railInset + 0.5f * density, sideH, fillPaint)
-            fillPaint.shader = null
-            fillPaint.alpha = 255
-            canvas.restoreToCount(sb)
-        }
-
-        // 上升微粒（左右各 3 颗，极轻量）
-        for (p in redSideParticles) {
-            val localMs = (now + p.delayMs) % p.durMs
-            val t = localMs.toFloat() / p.durMs.toFloat()
-            val alpha = when {
-                t < 0.15f -> t / 0.15f
-                else -> 1f - (t - 0.15f) / 0.85f
-            }.coerceIn(0f, 1f)
-            val baseX = if (p.side == 0) railInset + 2f * density else w - railInset - 2f * density
-            val px = baseX + p.dxDp * density * t
-            val py = h - h * p.dyRatio * t
-            val pr = (1.6f + 0.8f * (1f - t)) * density
-            fillPaint.color = Color.argb((alpha * 220f).toInt(), 255, 110, 130)
-            canvas.drawCircle(px, py, pr, fillPaint)
-            fillPaint.color = Color.argb((alpha * 240f).toInt(), 255, 228, 232)
-            canvas.drawCircle(px, py, pr * 0.45f, fillPaint)
-        }
-
-        // 5. 四角呼吸 L 型 HUD 角标（3.2s 呼吸）
-        val breath = (sin((now / 3200.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
-        val hudAlpha = ((0.38f + 0.52f * breath) * 255f).toInt()
-        strokePaint.color = Color.argb(hudAlpha, if (isDark) 248 else 220, if (isDark) 113 else 38, if (isDark) 113 else 38)
-        strokePaint.strokeWidth = 2f * density
-        drawCornerBrackets(canvas, w, h, 8f * density, 15f * density, strokePaint)
-    }
-
-    private fun drawEcoGreenAmbient(canvas: Canvas, w: Float, h: Float, now: Long) {
-        // 1. 极缓呼吸的顶部翠绿柔雾（6.4s 周期）
-        val breath = (sin((now / 6400.0) * 2.0 * PI) * 0.5 + 0.5).toFloat()
-        if (ecoMistShader != null) {
-            val mistH = (h * 0.32f).coerceAtLeast(90f * density)
-            fillPaint.shader = ecoMistShader
-            fillPaint.alpha = ((0.45f + 0.55f * breath) * 255f).toInt()
-            canvas.drawRect(0f, 0f, w, mistH, fillPaint)
-            fillPaint.shader = null
-            fillPaint.alpha = 255
-        }
-
-        // 2. 柔润翡翠顶边细线
-        strokePaint.color = Color.argb(
-            ((if (isDark) 90 else 75) + (35 * breath).toInt()).coerceIn(0, 255),
-            16, 185, 129
-        )
-        strokePaint.strokeWidth = 1.3f * density
-        canvas.drawPath(clipPath, strokePaint)
-
-        // 3. 极少数缓缓上浮的静谧露珠光点
-        for (m in ecoMotes) {
-            val t = ((now + m.delayMs) % m.durMs).toFloat() / m.durMs.toFloat()
-            val a = sin(t * PI).toFloat().coerceIn(0f, 1f)
-            val px = w * m.xRatio + sin(t * 2f * PI).toFloat() * m.swayDp * density
-            val py = h * (0.94f - 0.80f * t)
-            val r = m.radiusDp * density
-            fillPaint.color = Color.argb((a * (if (isDark) 95 else 70)).toInt(), 110, 231, 183)
-            canvas.drawCircle(px, py, r * 1.9f, fillPaint)
-            fillPaint.color = Color.argb((a * (if (isDark) 155 else 120)).toInt(), 209, 250, 229)
-            canvas.drawCircle(px, py, r * 0.72f, fillPaint)
-        }
-
-        // 4. 极简圆润微角标（低亮度呼吸，安静不抢眼）
-        strokePaint.color = Color.argb(
-            ((0.26f + 0.30f * breath) * 255f).toInt(),
-            if (isDark) 110 else 5,
-            if (isDark) 231 else 150,
-            if (isDark) 183 else 105
-        )
-        strokePaint.strokeWidth = 1.4f * density
-        drawCornerBrackets(canvas, w, h, 10f * density, 10f * density, strokePaint)
-    }
-
-    private fun drawCornerBrackets(
-        canvas: Canvas,
-        w: Float,
-        h: Float,
-        pad: Float,
-        len: Float,
-        paint: Paint
-    ) {
+    private fun drawCornerBrackets(canvas: Canvas, w: Float, h: Float, pad: Float, len: Float, paint: Paint) {
         val topPad = pad + 4f * density
-        // TL
         canvas.drawLine(pad, topPad, pad + len, topPad, paint)
         canvas.drawLine(pad, topPad, pad, topPad + len, paint)
-        // TR
         canvas.drawLine(w - pad, topPad, w - pad - len, topPad, paint)
         canvas.drawLine(w - pad, topPad, w - pad, topPad + len, paint)
-        // BL
         canvas.drawLine(pad, h - pad, pad + len, h - pad, paint)
         canvas.drawLine(pad, h - pad, pad, h - pad - len, paint)
-        // BR
         canvas.drawLine(w - pad, h - pad, w - pad - len, h - pad, paint)
         canvas.drawLine(w - pad, h - pad, w - pad, h - pad - len, paint)
     }
 }
 
 /**
- * 一次性全屏/全窗口切换爆发特效（挂在当前顶层 decorView 上，完全点击穿透，播完自动移除）：
- * - 性能模式（赤红，2.4s）：暗红幕布（浅色底同样醒目）→ 三行读数与12格斜切输出表充能 →
- *   中心闪光 + 双冲击波环 + 速度线 + 14 粒子 + 淡网格 + 四角锁定 →
- *   OVERDRIVE 大字砸入 + 红白双切片残像错位 + 「信号切断」收尾
- * - 省电模式（翠绿，1.9s）：柔和薄雾光晕 → 双层静谧水波涟漪 + 8 颗缓升光点 →
- *   居中展开细线与 ECO MODE 淡入淡出
+ * 一次性全窗口爆发过场 View（完全点击穿透，原生 VSYNC 满帧或限帧播放，支持全部高自由度参数）。
  */
 class ModeBurstOverlayView(
     context: Context,
-    private val mode: Int,
+    private val spec: ModeEffectSpec,
     private val isLightMode: Boolean,
     private val onFinished: (() -> Unit)? = null
 ) : View(context) {
@@ -585,6 +713,7 @@ class ModeBurstOverlayView(
     private val density = resources.displayMetrics.density
     private val spScale = resources.displayMetrics.scaledDensity
     private var progress = 0f
+    private var lastDrawMs = 0L
     private var animator: ValueAnimator? = null
     private val fillPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.FILL }
     private val strokePaint = Paint(Paint.ANTI_ALIAS_FLAG).apply { style = Paint.Style.STROKE }
@@ -593,32 +722,21 @@ class ModeBurstOverlayView(
         textAlign = Paint.Align.CENTER
         typeface = Typeface.MONOSPACE
     }
-    private val titleTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
-    private val ecoTitleTypeface = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+    private val boldItalicTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD_ITALIC)
+    private val boldTf = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
+    private val cleanTf = Typeface.create(Typeface.SANS_SERIF, Typeface.NORMAL)
+    private val serifTf = Typeface.create(Typeface.SERIF, Typeface.BOLD)
     private val barPath = Path()
     private val gridClipPath = Path()
 
-    // 与参考脚本相同的 14 颗放射粒子坐标（按 dp 缩放）
-    private data class BurstParticle(val dxDp: Float, val dyDp: Float, val delaySec: Float)
+    private data class RadialSeed(val dxDp: Float, val dyDp: Float, val delaySec: Float)
     private data class SpeedLine(val yRatio: Float, val delaySec: Float, val rev: Boolean)
-    private data class EcoDrop(val xRatio: Float, val yStartRatio: Float, val riseDp: Float, val rDp: Float, val delay: Float)
 
-    private val redParticles = listOf(
-        BurstParticle(147f, 24f, 0.00f),
-        BurstParticle(155f, 94f, 0.04f),
-        BurstParticle(109f, 171f, 0.08f),
-        BurstParticle(4f, 120f, 0.12f),
-        BurstParticle(-80f, 142f, 0.00f),
-        BurstParticle(-184f, 123f, 0.04f),
-        BurstParticle(-145f, 30f, 0.08f),
-        BurstParticle(-191f, -31f, 0.12f),
-        BurstParticle(-191f, -116f, 0.00f),
-        BurstParticle(-68f, -107f, 0.04f),
-        BurstParticle(-5f, -156f, 0.08f),
-        BurstParticle(99f, -175f, 0.12f),
-        BurstParticle(115f, -77f, 0.00f),
-        BurstParticle(189f, -38f, 0.04f)
-    )
+    private val radialSeeds = List(28) { idx ->
+        val angle = idx * 2.3999632
+        val dist = 95f + (idx % 5) * 28f
+        RadialSeed((cos(angle) * dist).toFloat(), (sin(angle) * dist).toFloat(), (idx % 4) * 0.04f)
+    }
 
     private val speedLines = listOf(
         SpeedLine(0.20f, 0.05f, false),
@@ -629,23 +747,11 @@ class ModeBurstOverlayView(
         SpeedLine(0.80f, 0.15f, true)
     )
 
-    private val ecoDrops = listOf(
-        EcoDrop(0.18f, 0.72f, 110f, 2.8f, 0.02f),
-        EcoDrop(0.29f, 0.64f, 95f, 2.0f, 0.12f),
-        EcoDrop(0.38f, 0.78f, 130f, 3.1f, 0.06f),
-        EcoDrop(0.48f, 0.58f, 88f, 2.2f, 0.18f),
-        EcoDrop(0.58f, 0.76f, 122f, 2.6f, 0.08f),
-        EcoDrop(0.67f, 0.62f, 100f, 1.9f, 0.15f),
-        EcoDrop(0.76f, 0.74f, 118f, 3.0f, 0.04f),
-        EcoDrop(0.85f, 0.66f, 92f, 2.2f, 0.10f)
-    )
-
-    private var cachedBgW = 0
-    private var cachedBgH = 0
+    private var cachedW = 0
+    private var cachedH = 0
     private var scrimShader: Shader? = null
     private var flashShader: Shader? = null
     private var bannerShader: Shader? = null
-    private var ecoAuraShader: Shader? = null
 
     init {
         isClickable = false
@@ -656,22 +762,29 @@ class ModeBurstOverlayView(
 
     fun startBurst() {
         cancel()
-        val durationMs = if (mode == ModeFxConstants.MODE_PERF_RED) 2400L else 1900L
-        runCatching { performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
+        if (!spec.enabled || spec.burstStyle == "none") {
+            cleanupAndFinish()
+            return
+        }
+        if (spec.customHaptic) {
+            runCatching { performHapticFeedback(HapticFeedbackConstants.VIRTUAL_KEY) }
+        }
+        val minStepMs = if (spec.targetFps <= 0) 0L else (1000L / spec.targetFps.coerceIn(10, 120))
+        lastDrawMs = 0L
         animator = ValueAnimator.ofFloat(0f, 1f).apply {
-            duration = durationMs
+            duration = spec.durationMs.coerceIn(600L, 4500L)
             interpolator = LinearInterpolator()
             addUpdateListener { va ->
                 progress = va.animatedValue as Float
-                invalidate()
+                val now = SystemClock.uptimeMillis()
+                if (minStepMs == 0L || lastDrawMs == 0L || progress >= 0.99f || now - lastDrawMs >= minStepMs) {
+                    lastDrawMs = now
+                    invalidate()
+                }
             }
             addListener(object : AnimatorListenerAdapter() {
-                override fun onAnimationEnd(animation: Animator) {
-                    cleanupAndFinish()
-                }
-                override fun onAnimationCancel(animation: Animator) {
-                    cleanupAndFinish()
-                }
+                override fun onAnimationEnd(animation: Animator) = cleanupAndFinish()
+                override fun onAnimationCancel(animation: Animator) = cleanupAndFinish()
             })
             start()
         }
@@ -701,132 +814,452 @@ class ModeBurstOverlayView(
     private fun ensureShaders(w: Float, h: Float) {
         val iw = w.toInt()
         val ih = h.toInt()
-        if (cachedBgW == iw && cachedBgH == ih && (scrimShader != null || ecoAuraShader != null)) return
-        cachedBgW = iw
-        cachedBgH = ih
+        if (cachedW == iw && cachedH == ih && scrimShader != null) return
+        cachedW = iw
+        cachedH = ih
         val cx = w * 0.5f
         val cy = h * 0.5f
         val rad = maxOf(w, h) * 0.68f
-        if (mode == ModeFxConstants.MODE_PERF_RED) {
-            // 浅色模式下叠加更扎实的暗红幕布，深色模式下做电影感暗角聚光
-            val innerColor = if (isLightMode) Color.argb(196, 45, 6, 12) else Color.argb(120, 32, 4, 8)
-            val outerColor = if (isLightMode) Color.argb(218, 14, 5, 8) else Color.argb(176, 6, 2, 4)
-            scrimShader = RadialGradient(cx, cy, rad, innerColor, outerColor, Shader.TileMode.CLAMP)
-            flashShader = RadialGradient(
-                cx, cy, min(w, h) * 0.72f,
-                intArrayOf(
-                    Color.argb(115, 255, 165, 175),
-                    Color.argb(72, 239, 68, 68),
-                    Color.argb(24, 239, 68, 68),
-                    Color.argb(0, 239, 68, 68)
-                ),
-                floatArrayOf(0f, 0.36f, 0.62f, 1f),
-                Shader.TileMode.CLAMP
-            )
-            bannerShader = LinearGradient(
-                -cx, 0f, cx, 0f,
-                intArrayOf(
-                    Color.argb(0, 6, 3, 5),
-                    Color.argb(150, 6, 3, 5),
-                    Color.argb(150, 6, 3, 5),
-                    Color.argb(0, 6, 3, 5)
-                ),
-                floatArrayOf(0f, 0.16f, 0.84f, 1f),
+        val isGentle = spec.burstStyle == "ripple" || spec.burstStyle == "aurora" || spec.burstStyle == "ink" || spec.burstStyle == "minimal"
+        if (isGentle && isLightMode) {
+            scrimShader = RadialGradient(
+                cx, cy, rad,
+                ModeFxConstants.withAlphaInt(ModeFxConstants.lighten(spec.secondaryColor, 0.78f), 170),
+                ModeFxConstants.withAlphaInt(ModeFxConstants.lighten(spec.primaryColor, 0.72f), 125),
                 Shader.TileMode.CLAMP
             )
         } else {
-            val auraInner = if (isLightMode) Color.argb(165, 230, 248, 240) else Color.argb(105, 8, 42, 32)
-            val auraOuter = if (isLightMode) Color.argb(95, 212, 238, 228) else Color.argb(115, 4, 18, 15)
-            scrimShader = RadialGradient(cx, cy, rad, auraInner, auraOuter, Shader.TileMode.CLAMP)
-            ecoAuraShader = RadialGradient(
-                cx, cy, min(w, h) * 0.56f,
-                intArrayOf(
-                    Color.argb(if (isLightMode) 90 else 86, 110, 231, 183),
-                    Color.argb(if (isLightMode) 48 else 42, 16, 185, 129),
-                    Color.argb(0, 16, 185, 129)
-                ),
-                floatArrayOf(0f, 0.45f, 1f),
+            val darkOuter = ModeFxConstants.darken(spec.scrimColor, 0.35f)
+            val aIn = if (isLightMode) 202 else if (isGentle) 128 else 135
+            val aOut = if (isLightMode) 222 else if (isGentle) 142 else 188
+            scrimShader = RadialGradient(
+                cx, cy, rad,
+                ModeFxConstants.withAlphaInt(spec.scrimColor, aIn),
+                ModeFxConstants.withAlphaInt(darkOuter, aOut),
                 Shader.TileMode.CLAMP
             )
         }
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        flashShader = RadialGradient(
+            cx, cy, min(w, h) * 0.68f,
+            intArrayOf(
+                ModeFxConstants.withAlphaInt(spec.coreColor, (125 * glow).toInt()),
+                ModeFxConstants.withAlphaInt(spec.primaryColor, (76 * glow).toInt()),
+                ModeFxConstants.withAlphaInt(spec.secondaryColor, (26 * glow).toInt()),
+                ModeFxConstants.withAlphaInt(spec.secondaryColor, 0)
+            ),
+            floatArrayOf(0f, 0.35f, 0.62f, 1f),
+            Shader.TileMode.CLAMP
+        )
+        bannerShader = LinearGradient(
+            -cx, 0f, cx, 0f,
+            intArrayOf(
+                ModeFxConstants.withAlphaInt(Color.BLACK, 0),
+                ModeFxConstants.withAlphaInt(ModeFxConstants.darken(spec.scrimColor, 0.3f), 160),
+                ModeFxConstants.withAlphaInt(ModeFxConstants.darken(spec.scrimColor, 0.3f), 160),
+                ModeFxConstants.withAlphaInt(Color.BLACK, 0)
+            ),
+            floatArrayOf(0f, 0.16f, 0.84f, 1f),
+            Shader.TileMode.CLAMP
+        )
     }
 
     override fun onDraw(canvas: Canvas) {
         super.onDraw(canvas)
         val w = width.toFloat()
         val h = height.toFloat()
-        if (w <= 0f || h <= 0f) return
+        if (w <= 0f || h <= 0f || !spec.enabled || spec.burstStyle == "none") return
         ensureShaders(w, h)
-
-        if (mode == ModeFxConstants.MODE_PERF_RED) {
-            drawRedMechBurst(canvas, w, h, progress)
-        } else {
-            drawGreenEcoBurst(canvas, w, h, progress)
+        when (spec.burstStyle) {
+            "ripple" -> drawRippleBurst(canvas, w, h, progress)
+            "slash" -> drawSlashBurst(canvas, w, h, progress)
+            "aurora" -> drawAuroraBurst(canvas, w, h, progress)
+            "pixel" -> drawPixelBurst(canvas, w, h, progress)
+            "ink" -> drawInkBurst(canvas, w, h, progress)
+            "minimal" -> drawMinimalBurst(canvas, w, h, progress)
+            else -> drawMechBurst(canvas, w, h, progress)
         }
     }
 
-    private fun drawRedMechBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
-        val tSec = p * 2.4f
-        val cx = w * 0.5f
-        val cy = h * 0.47f
+    private fun computeScrimAlpha(p: Float): Float = (when {
+        p < 0.08f -> p / 0.08f
+        p < 0.80f -> 1f
+        else -> ((1f - p) / 0.20f).coerceIn(0f, 1f)
+    } * spec.scrimOpacity).coerceIn(0f, 1f)
 
-        // 0. 幕布（浅色模式强化对比，0..6% 迅速压暗，84% 后退场）
-        val scrimAlpha = when {
-            p < 0.06f -> p / 0.06f
-            p < 0.84f -> 1f
-            else -> ((1f - p) / 0.16f).coerceIn(0f, 1f)
-        }
+    private fun drawScrim(canvas: Canvas, w: Float, h: Float, alpha: Float) {
+        if (alpha <= 0.01f) return
         fillPaint.shader = scrimShader
-        fillPaint.alpha = (scrimAlpha * 255f).toInt()
+        fillPaint.alpha = (alpha.coerceIn(0f, 1f) * 255f).toInt()
         canvas.drawRect(0f, 0f, w, h, fillPaint)
         fillPaint.shader = null
         fillPaint.alpha = 255
+    }
 
-        // 1. 六角/斜线能量网格（0.50s..2.00s，轻量化斜线）
-        if (tSec in 0.50f..2.00f) {
-            val gp = (tSec - 0.50f) / 1.50f
-            val ga = if (gp < 0.18f) gp / 0.18f else 1f - (gp - 0.18f) / 0.82f
-            val gridScale = 1.10f - 0.10f * gp
-            val gs = canvas.save()
-            canvas.translate(cx, cy)
-            canvas.scale(gridScale, gridScale)
-            val radLimit = min(w, h) * 0.44f
-            gridClipPath.reset()
-            gridClipPath.addCircle(0f, 0f, radLimit, Path.Direction.CW)
-            canvas.clipPath(gridClipPath)
-            strokePaint.strokeWidth = density
-            strokePaint.color = Color.argb((ga * 46f).toInt().coerceIn(0, 255), 255, 90, 100)
-            val step = 28f * density
-            var d = -radLimit * 2f
-            while (d <= radLimit * 2f) {
-                canvas.drawLine(d - radLimit, -radLimit, d + radLimit, radLimit, strokePaint)
-                canvas.drawLine(d + radLimit, -radLimit, d - radLimit, radLimit, strokePaint)
-                d += step
+    private fun drawTitleWithExit(
+        canvas: Canvas,
+        w: Float,
+        h: Float,
+        cx: Float,
+        baseCy: Float,
+        p: Float,
+        inStart: Float,
+        inEnd: Float,
+        useBand: Boolean,
+        heroTf: Typeface,
+        lightInkMode: Boolean
+    ) {
+        val heroTitle = spec.heroTitle
+        val heroSub = spec.heroSubtitle
+        if (heroTitle.isEmpty() && heroSub.isEmpty()) return
+        val cy = baseCy + spec.titleOffsetY.coerceIn(-0.3f, 0.3f) * h
+        val drawBand = useBand && spec.bannerEnabled
+
+        var alpha = 1f
+        var scaleX = 1f
+        var scaleY = 1f
+        var shiftX = 0f
+        var skewX = 0f
+
+        if (p < inStart) return
+        if (p < inEnd) {
+            val k = ((p - inStart) / (inEnd - inStart)).coerceIn(0f, 1f)
+            alpha = k
+            scaleX = if (drawBand) 1.48f - 0.50f * k else 0.94f + 0.06f * k
+            scaleY = scaleX
+        } else if (p < 0.82f) {
+            if (spec.shakeStrength > 0.01f && p < inEnd + 0.30f) {
+                val sp = (p - inEnd) / 0.30f
+                val mag = (1f - sp) * 2.4f * density * spec.shakeStrength
+                shiftX = if (((sp * 16f).toInt() and 1) == 0) -mag else mag
             }
-            canvas.restoreToCount(gs)
+        } else {
+            val ep = ((p - 0.82f) / 0.18f).coerceIn(0f, 1f)
+            when (spec.exitStyle) {
+                "cutoff" -> when {
+                    ep < 0.15f -> { shiftX = 7f * density; skewX = -0.14f }
+                    ep < 0.28f -> { shiftX = -9f * density; alpha = 0.92f }
+                    ep < 0.36f -> { alpha = 0.20f }
+                    ep < 0.52f -> { shiftX = 5f * density; scaleY = 0.85f }
+                    ep < 0.64f -> { shiftX = -4f * density }
+                    ep < 0.72f -> { alpha = 0f }
+                    ep < 0.88f -> { alpha = 0.86f; shiftX = 12f * density; scaleY = 0.50f }
+                    else -> { alpha = 0f }
+                }
+                "shrink" -> {
+                    scaleX = 1f + 0.32f * ep
+                    scaleY = (1f - 0.96f * ep).coerceAtLeast(0.03f)
+                    alpha = (1f - ep * ep).coerceIn(0f, 1f)
+                }
+                "zoom" -> {
+                    scaleX = 1f + 0.24f * ep
+                    scaleY = scaleX
+                    alpha = (1f - ep).coerceIn(0f, 1f)
+                }
+                else -> alpha = (1f - ep).coerceIn(0f, 1f)
+            }
         }
 
-        // 2. 四周红光频闪框（0.52s..1.82s）
-        if (tSec in 0.52f..1.82f) {
-            val tp = (tSec - 0.52f) / 1.30f
+        if (alpha <= 0.01f) return
+        val ts = canvas.save()
+        canvas.translate(cx + shiftX, cy)
+        canvas.scale(scaleX, scaleY)
+        if (skewX != 0f) canvas.skew(skewX, 0f)
+
+        val heroSize = (spec.titleSizeSp * (if (w < 380f * density) 0.86f else 1f)) * spScale
+        val bandHalfH = (heroSize * 0.72f + 18f * density).coerceAtLeast(36f * density)
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+
+        if (drawBand) {
+            fillPaint.shader = bannerShader
+            fillPaint.alpha = (alpha * 245f).toInt()
+            canvas.drawRect(-cx - 24f * density, -bandHalfH, cx + 24f * density, bandHalfH, fillPaint)
+            fillPaint.shader = null
+            val lineGrad = LinearGradient(
+                -w * 0.45f, 0f, w * 0.45f, 0f,
+                intArrayOf(
+                    ModeFxConstants.withAlphaInt(spec.primaryColor, 0),
+                    ModeFxConstants.withAlphaInt(spec.primaryColor, (alpha * 230f * glow).toInt()),
+                    ModeFxConstants.withAlphaInt(spec.primaryColor, (alpha * 230f * glow).toInt()),
+                    ModeFxConstants.withAlphaInt(spec.primaryColor, 0)
+                ),
+                floatArrayOf(0f, 0.22f, 0.78f, 1f), Shader.TileMode.CLAMP
+            )
+            fillPaint.shader = lineGrad
+            fillPaint.alpha = 255
+            canvas.drawRect(-w * 0.45f, -bandHalfH, w * 0.45f, -bandHalfH + 1.3f * density, fillPaint)
+            canvas.drawRect(-w * 0.45f, bandHalfH - 1.3f * density, w * 0.45f, bandHalfH, fillPaint)
+            fillPaint.shader = null
+        }
+
+        val heroY = if (heroSub.isEmpty()) heroSize * 0.32f else -2f * density
+        textPaint.typeface = heroTf
+        textPaint.textSize = heroSize
+        textPaint.letterSpacing = spec.letterSpacing.coerceIn(0f, 0.6f)
+
+        val mainTextCol = if (lightInkMode) ModeFxConstants.darken(spec.primaryColor, 0.42f) else spec.textColor
+        if (!lightInkMode && glow > 0.05f) {
+            textPaint.color = ModeFxConstants.withAlpha(spec.secondaryColor, alpha * 0.45f * glow)
+            canvas.drawText(heroTitle, 0f, heroY + 2f * density, textPaint)
+        }
+        textPaint.color = ModeFxConstants.withAlpha(mainTextCol, alpha)
+        canvas.drawText(heroTitle, 0f, heroY, textPaint)
+
+        if (spec.glitchSlice && heroTitle.isNotEmpty()) {
+            val dxA = computeSliceShift(p, true)
+            val dxB = computeSliceShift(p, false)
+            if (dxA != 0f) {
+                val sa = canvas.save()
+                canvas.clipRect(-w * 0.5f, heroY - heroSize * 0.76f, w * 0.5f, heroY - heroSize * 0.34f)
+                textPaint.color = ModeFxConstants.withAlpha(spec.primaryColor, alpha * 0.88f)
+                canvas.drawText(heroTitle, dxA * density, heroY, textPaint)
+                canvas.restoreToCount(sa)
+            }
+            if (dxB != 0f) {
+                val sb = canvas.save()
+                canvas.clipRect(-w * 0.5f, heroY - heroSize * 0.32f, w * 0.5f, heroY + heroSize * 0.04f)
+                textPaint.color = ModeFxConstants.withAlpha(spec.coreColor, alpha * 0.84f)
+                canvas.drawText(heroTitle, dxB * density, heroY, textPaint)
+                canvas.restoreToCount(sb)
+            }
+        }
+
+        if (heroSub.isNotEmpty()) {
+            val subCol = if (lightInkMode) ModeFxConstants.darken(spec.primaryColor, 0.55f) else spec.coreColor
+            if (!drawBand) {
+                val lineHalf = (60f * density) * alpha
+                strokePaint.strokeWidth = 1.2f * density
+                strokePaint.color = ModeFxConstants.withAlpha(spec.primaryColor, alpha * 0.78f)
+                canvas.drawLine(-lineHalf, 5f * density, lineHalf, 5f * density, strokePaint)
+            }
+            textPaint.typeface = boldTf
+            textPaint.textSize = 10.5f * spScale
+            textPaint.letterSpacing = (spec.letterSpacing + 0.14f).coerceIn(0f, 0.6f)
+            textPaint.color = ModeFxConstants.withAlpha(subCol, alpha * 0.92f)
+            canvas.drawText(heroSub, 0f, 22f * density, textPaint)
+        }
+        textPaint.letterSpacing = 0f
+        canvas.restoreToCount(ts)
+    }
+
+    private fun computeSliceShift(p: Float, first: Boolean): Float = when {
+        p in 0.258f..0.311f -> if (first) -10f else 8f
+        p in 0.311f..0.363f -> if (first) 8f else -7f
+        p in 0.363f..0.416f -> if (first) -6f else 5f
+        p in 0.416f..0.480f -> if (first) 4f else -3f
+        p in 0.825f..0.865f -> if (first) -16f else 14f
+        p in 0.865f..0.905f -> if (first) 14f else -18f
+        p in 0.905f..0.945f -> if (first) -20f else 10f
+        p in 0.945f..0.968f -> if (first) 9f else -12f
+        else -> 0f
+    }
+
+    private fun drawSysReadout(canvas: Canvas, h: Float, cx: Float, baseCy: Float, p: Float) {
+        if (!spec.showSysReadout || p > 0.92f) return
+        val a = if (p < 0.78f) 1f else ((0.92f - p) / 0.14f).coerceIn(0f, 1f)
+        val topY = baseCy + spec.titleOffsetY.coerceIn(-0.3f, 0.3f) * h - 92f * density
+        monoPaint.textSize = 10.5f * spScale
+        monoPaint.isFakeBoldText = true
+
+        if (spec.sysLine1.isNotEmpty()) {
+            val l1a = if (p < 0.08f) (if (p > 0.03f) 1f else 0.4f) else 1f
+            monoPaint.color = ModeFxConstants.withAlpha(spec.coreColor, a * l1a * 0.96f)
+            canvas.drawText(spec.sysLine1, cx, topY, monoPaint)
+        }
+        if (p >= 0.05f) {
+            val rowY = topY + 18f * density
+            val barW = 5.5f * density
+            val barGap = 2.5f * density
+            val skew = if (spec.burstStyle == "pixel") 0f else 2.8f * density
+            val totalBarsW = 12 * barW + 11 * barGap
+            val startBarX = cx - totalBarsW * 0.5f + (if (spec.sysLabel.isNotEmpty()) 12f * density else 0f)
+            if (spec.sysLabel.isNotEmpty()) {
+                monoPaint.textAlign = Paint.Align.RIGHT
+                monoPaint.color = ModeFxConstants.withAlpha(spec.coreColor, a * 0.94f)
+                canvas.drawText(spec.sysLabel, startBarX - 10f * density, rowY, monoPaint)
+            }
+            for (i in 0 until 12) {
+                val segStart = 0.065f + i * 0.015f
+                val segLit = ((p - segStart) / 0.035f).coerceIn(0f, 1f)
+                val segAlpha = (0.14f + 0.86f * segLit) * a
+                val bx = startBarX + i * (barW + barGap)
+                val bt = rowY - 9f * density
+                val bb = rowY + 0.5f * density
+                fillPaint.color = ModeFxConstants.withAlpha(spec.primaryColor, segAlpha)
+                barPath.reset()
+                barPath.moveTo(bx + skew, bt)
+                barPath.lineTo(bx + skew + barW, bt)
+                barPath.lineTo(bx + barW, bb)
+                barPath.lineTo(bx, bb)
+                barPath.close()
+                canvas.drawPath(barPath, fillPaint)
+            }
+            if (spec.sysPct.isNotEmpty()) {
+                val pctA = if (p < 0.24f) 0.30f else if ((p in 0.28f..0.34f) || (p in 0.40f..0.46f)) 1f else 0.72f
+                monoPaint.textAlign = Paint.Align.LEFT
+                monoPaint.color = ModeFxConstants.withAlpha(spec.textColor, a * pctA)
+                canvas.drawText(spec.sysPct, startBarX + totalBarsW + 9f * density, rowY, monoPaint)
+            }
+            monoPaint.textAlign = Paint.Align.CENTER
+        }
+        if (spec.sysLine3.isNotEmpty() && p >= 0.23f) {
+            monoPaint.color = ModeFxConstants.withAlpha(spec.textColor, a * 0.96f)
+            canvas.drawText(spec.sysLine3, cx, topY + 34f * density, monoPaint)
+        }
+    }
+
+    private fun drawCornerHudLock(canvas: Canvas, w: Float, h: Float, cx: Float, cy: Float, p: Float, lightInkMode: Boolean) {
+        if (!spec.showCornerHud || p < 0.28f || p > 0.94f) return
+        val lp = ((p - 0.28f) / 0.24f).coerceIn(0f, 1f)
+        val lockScale = if (lp < 0.70f) 1.55f - 0.63f * (lp / 0.70f) else 0.92f + 0.08f * ((lp - 0.70f) / 0.30f)
+        val lockAlpha = if (p > 0.84f) (0.94f - p) / 0.10f else min(1f, lp / 0.45f)
+        val hs = canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(lockScale, lockScale)
+        strokePaint.strokeWidth = 2.2f * density
+        val c = if (lightInkMode) ModeFxConstants.darken(spec.primaryColor, 0.72f) else spec.secondaryColor
+        strokePaint.color = ModeFxConstants.withAlpha(c, lockAlpha * 0.92f)
+        val hw = w * 0.44f
+        val hh = h * 0.42f
+        val bl = (spec.cornerSizeDp + 4f) * density
+        canvas.drawLine(-hw, -hh, -hw + bl, -hh, strokePaint)
+        canvas.drawLine(-hw, -hh, -hw, -hh + bl, strokePaint)
+        canvas.drawLine(hw, -hh, hw - bl, -hh, strokePaint)
+        canvas.drawLine(hw, -hh, hw, -hh + bl, strokePaint)
+        canvas.drawLine(-hw, hh, -hw + bl, hh, strokePaint)
+        canvas.drawLine(-hw, hh, -hw, hh - bl, strokePaint)
+        canvas.drawLine(hw, hh, hw - bl, hh, strokePaint)
+        canvas.drawLine(hw, hh, hw, hh - bl, strokePaint)
+        canvas.restoreToCount(hs)
+    }
+
+    private fun drawRadialParticles(canvas: Canvas, w: Float, h: Float, cx: Float, cy: Float, p: Float, startP: Float, pixelSquares: Boolean) {
+        if (!spec.showParticles || spec.particleCount <= 0) return
+        val count = spec.particleCount.coerceIn(0, radialSeeds.size)
+        val pScale = (min(w, h) / (380f * density)).coerceIn(0.75f, 1.35f)
+        val pSz = spec.particleSize.coerceIn(0.4f, 2.5f)
+        for (i in 0 until count) {
+            val pt = radialSeeds[i]
+            val lt = (p - (startP + pt.delaySec * 0.35f)) / 0.48f
+            if (lt !in 0f..1f) continue
+            val ease = 1f - (1f - lt) * (1f - lt) * (1f - lt)
+            val pa = if (lt < 0.12f) lt / 0.12f else 1f - (lt - 0.12f) / 0.88f
+            val px = cx + pt.dxDp * density * pScale * ease
+            val py = cy + pt.dyDp * density * pScale * ease
+            val pr = (3.4f * (1.15f - 0.85f * lt)).coerceAtLeast(0.9f) * density * pSz
+            if (pixelSquares) {
+                val sz = pr * 1.65f
+                fillPaint.color = ModeFxConstants.withAlpha(if (i % 3 == 0) spec.coreColor else spec.primaryColor, pa * 0.92f)
+                canvas.drawRect(px - sz, py - sz, px + sz, py + sz, fillPaint)
+            } else {
+                fillPaint.color = ModeFxConstants.withAlpha(spec.primaryColor, pa * 0.85f)
+                canvas.drawCircle(px, py, pr * 1.6f, fillPaint)
+                fillPaint.color = ModeFxConstants.withAlpha(spec.coreColor, pa * 0.96f)
+                canvas.drawCircle(px, py, pr * 0.72f, fillPaint)
+            }
+        }
+    }
+
+    private fun drawSpeedLines(canvas: Canvas, w: Float, h: Float, p: Float, startP: Float) {
+        if (!spec.showSpeedLines) return
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        for (line in speedLines) {
+            val lt = (p - (startP + line.delaySec * 0.35f)) / 0.24f
+            if (lt !in 0f..1f) continue
+            val la = (if (lt < 0.20f) lt / 0.20f else 1f - (lt - 0.20f) / 0.80f) * glow
+            val lw = w * 0.42f
+            val ly = h * line.yRatio
+            val lx = if (!line.rev) -lw + (w + lw * 1.3f) * lt else w - (w + lw * 1.3f) * lt
+            val grad = if (!line.rev) {
+                LinearGradient(lx, ly, lx + lw, ly, intArrayOf(
+                    ModeFxConstants.withAlphaInt(spec.secondaryColor, 0),
+                    ModeFxConstants.withAlphaInt(spec.secondaryColor, (la * 235f).toInt()),
+                    ModeFxConstants.withAlphaInt(spec.coreColor, 0)
+                ), floatArrayOf(0f, 0.72f, 1f), Shader.TileMode.CLAMP)
+            } else {
+                LinearGradient(lx + lw, ly, lx, ly, intArrayOf(
+                    ModeFxConstants.withAlphaInt(spec.secondaryColor, 0),
+                    ModeFxConstants.withAlphaInt(spec.secondaryColor, (la * 235f).toInt()),
+                    ModeFxConstants.withAlphaInt(spec.coreColor, 0)
+                ), floatArrayOf(0f, 0.72f, 1f), Shader.TileMode.CLAMP)
+            }
+            fillPaint.shader = grad
+            fillPaint.alpha = 255
+            canvas.drawRect(lx, ly - 0.9f * density, lx + lw, ly + 0.9f * density, fillPaint)
+            fillPaint.shader = null
+        }
+    }
+
+    private fun drawGridMesh(canvas: Canvas, w: Float, h: Float, cx: Float, cy: Float, p: Float, startP: Float, pixelRect: Boolean) {
+        if (!spec.showGrid || p < startP || p > startP + 0.62f) return
+        val gp = (p - startP) / 0.62f
+        val ga = if (gp < 0.18f) gp / 0.18f else 1f - (gp - 0.18f) / 0.82f
+        val gridScale = 1.10f - 0.10f * gp
+        val gs = canvas.save()
+        canvas.translate(cx, cy)
+        canvas.scale(gridScale, gridScale)
+        val radLimit = min(w, h) * 0.45f
+        gridClipPath.reset()
+        gridClipPath.addCircle(0f, 0f, radLimit, Path.Direction.CW)
+        canvas.clipPath(gridClipPath)
+        strokePaint.strokeWidth = density
+        strokePaint.color = ModeFxConstants.withAlpha(spec.secondaryColor, ga * 0.22f)
+        val step = 28f * density
+        var d = -radLimit * 2f
+        while (d <= radLimit * 2f) {
+            if (pixelRect) {
+                canvas.drawLine(d, -radLimit, d, radLimit, strokePaint)
+                canvas.drawLine(-radLimit, d, radLimit, d, strokePaint)
+            } else {
+                canvas.drawLine(d - radLimit, -radLimit, d + radLimit, radLimit, strokePaint)
+                canvas.drawLine(d + radLimit, -radLimit, d - radLimit, radLimit, strokePaint)
+            }
+            d += step
+        }
+        canvas.restoreToCount(gs)
+    }
+
+    private fun drawShockRing(canvas: Canvas, cx: Float, cy: Float, elapsed: Float, dur: Float) {
+        if (elapsed !in 0f..dur) return
+        val k = elapsed / dur
+        val eased = 1f - (1f - k) * (1f - k) * (1f - k)
+        val radius = 60f * density * (0.15f + 6.3f * eased)
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        val alpha = ((1f - k) * 230f * glow).toInt().coerceIn(0, 255)
+        strokePaint.strokeWidth = 2.2f * density
+        strokePaint.color = ModeFxConstants.withAlphaInt(spec.coreColor, alpha)
+        canvas.drawCircle(cx, cy, radius, strokePaint)
+        strokePaint.strokeWidth = 6f * density
+        strokePaint.color = ModeFxConstants.withAlphaInt(spec.primaryColor, (alpha * 0.30f).toInt())
+        canvas.drawCircle(cx, cy, radius, strokePaint)
+    }
+
+    private fun drawMechBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.47f
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        drawScrim(canvas, w, h, computeScrimAlpha(p))
+        drawGridMesh(canvas, w, h, cx, cy, p, 0.21f, pixelRect = false)
+
+        if (p in 0.22f..0.76f) {
+            val tp = (p - 0.22f) / 0.54f
             val ta = when {
                 tp < 0.08f -> tp / 0.08f
                 tp < 0.20f -> 1f - 0.65f * ((tp - 0.08f) / 0.12f)
                 tp < 0.30f -> 0.35f + 0.55f * ((tp - 0.20f) / 0.10f)
                 tp < 0.60f -> 0.90f - 0.45f * ((tp - 0.30f) / 0.30f)
                 else -> (0.45f * (1f - (tp - 0.60f) / 0.40f)).coerceAtLeast(0f)
-            }
+            } * glow
             strokePaint.strokeWidth = 3f * density
-            strokePaint.color = Color.argb((ta * 235f).toInt(), 255, 80, 96)
+            strokePaint.color = ModeFxConstants.withAlpha(spec.primaryColor, ta * 0.92f)
             canvas.drawRect(1.5f * density, 1.5f * density, w - 1.5f * density, h - 1.5f * density, strokePaint)
             strokePaint.strokeWidth = 18f * density
-            strokePaint.color = Color.argb((ta * 64f).toInt(), 239, 68, 68)
+            strokePaint.color = ModeFxConstants.withAlpha(spec.secondaryColor, ta * 0.26f)
             canvas.drawRect(0f, 0f, w, h, strokePaint)
         }
 
-        // 3. 中心径向闪光（0.55s..1.65s）
-        if (tSec in 0.55f..1.65f) {
-            val fp = (tSec - 0.55f) / 1.10f
+        if (p in 0.23f..0.69f) {
+            val fp = (p - 0.23f) / 0.46f
             val fa = when {
                 fp < 0.08f -> fp / 0.08f
                 fp < 0.30f -> 1f - 0.55f * ((fp - 0.08f) / 0.22f)
@@ -839,437 +1272,190 @@ class ModeBurstOverlayView(
             fillPaint.alpha = 255
         }
 
-        // 4. 双层冲击波圆环（0.55s / 0.71s）
-        drawShockRing(canvas, cx, cy, tSec - 0.55f, 0.90f)
-        drawShockRing(canvas, cx, cy, tSec - 0.71f, 0.90f)
-
-        // 5. 6 条左右对穿速度线（0.55s 起）
-        for (line in speedLines) {
-            val lt = (tSec - (0.55f + line.delaySec)) / 0.55f
-            if (lt !in 0f..1f) continue
-            val la = if (lt < 0.20f) lt / 0.20f else 1f - (lt - 0.20f) / 0.80f
-            val lw = w * 0.42f
-            val ly = h * line.yRatio
-            val lx = if (!line.rev) {
-                -lw + (w + lw * 1.3f) * lt
-            } else {
-                w - (w + lw * 1.3f) * lt
-            }
-            val grad = if (!line.rev) {
-                LinearGradient(
-                    lx, ly, lx + lw, ly,
-                    intArrayOf(
-                        Color.argb(0, 255, 150, 150),
-                        Color.argb((la * 235f).toInt(), 255, 175, 182),
-                        Color.argb(0, 255, 225, 230)
-                    ),
-                    floatArrayOf(0f, 0.72f, 1f), Shader.TileMode.CLAMP
-                )
-            } else {
-                LinearGradient(
-                    lx + lw, ly, lx, ly,
-                    intArrayOf(
-                        Color.argb(0, 255, 150, 150),
-                        Color.argb((la * 235f).toInt(), 255, 175, 182),
-                        Color.argb(0, 255, 225, 230)
-                    ),
-                    floatArrayOf(0f, 0.72f, 1f), Shader.TileMode.CLAMP
-                )
-            }
-            fillPaint.shader = grad
-            fillPaint.alpha = 255
-            canvas.drawRect(lx, ly - 0.85f * density, lx + lw, ly + 0.85f * density, fillPaint)
-            fillPaint.shader = null
+        for (r in 0 until spec.ringCount.coerceIn(0, 4)) {
+            drawShockRing(canvas, cx, cy, p - (0.23f + r * 0.07f), 0.38f)
         }
-
-        // 6. 14 颗放射红白粒子（0.55s 起）
-        val pScale = (min(w, h) / (380f * density)).coerceIn(0.75f, 1.35f)
-        for (pt in redParticles) {
-            val lt = (tSec - (0.55f + pt.delaySec)) / 1.15f
-            if (lt !in 0f..1f) continue
-            val ease = 1f - (1f - lt) * (1f - lt) * (1f - lt)
-            val pa = if (lt < 0.12f) lt / 0.12f else 1f - (lt - 0.12f) / 0.88f
-            val px = cx + pt.dxDp * density * pScale * ease
-            val py = cy + pt.dyDp * density * pScale * ease
-            val pr = (3.4f * (1.15f - 0.85f * lt)).coerceAtLeast(0.8f) * density
-            fillPaint.color = Color.argb((pa * 215f).toInt(), 255, 84, 112)
-            canvas.drawCircle(px, py, pr * 1.6f, fillPaint)
-            fillPaint.color = Color.argb((pa * 245f).toInt(), 255, 225, 230)
-            canvas.drawCircle(px, py, pr * 0.72f, fillPaint)
-        }
-
-        // 7. 阶段① 系统读数 + 12 格斜切输出表（0..2.2s）
-        if (p < 0.94f) {
-            val sysAlpha = if (p < 0.80f) 1f else ((0.94f - p) / 0.14f).coerceIn(0f, 1f)
-            val topY = cy - 92f * density
-            monoPaint.textSize = 10.5f * spScale
-            monoPaint.isFakeBoldText = true
-
-            // l1
-            val l1a = if (tSec < 0.18f) (if (tSec > 0.08f) 1f else 0.4f) else 1f
-            monoPaint.color = Color.argb((sysAlpha * l1a * 245f).toInt(), 252, 165, 165)
-            canvas.drawText("▶ LIMITER RELEASE", cx, topY, monoPaint)
-
-            // l2: 输出标签 + 12 格斜切红条 + 300%
-            if (tSec >= 0.12f) {
-                val rowY = topY + 18f * density
-                val barW = 5.5f * density
-                val barGap = 2.5f * density
-                val skew = 2.8f * density
-                val totalBarsW = 12 * barW + 11 * barGap
-                val startBarX = cx - totalBarsW * 0.5f + 12f * density
-                monoPaint.textAlign = Paint.Align.RIGHT
-                monoPaint.color = Color.argb((sysAlpha * 240f).toInt(), 254, 202, 202)
-                canvas.drawText("OUTPUT", startBarX - 10f * density, rowY, monoPaint)
-
-                for (i in 0 until 12) {
-                    val segStart = 0.16f + i * 0.035f
-                    val segLit = ((tSec - segStart) / 0.08f).coerceIn(0f, 1f)
-                    val segAlpha = (0.12f + 0.88f * segLit) * sysAlpha
-                    val bx = startBarX + i * (barW + barGap)
-                    val bt = rowY - 9f * density
-                    val bb = rowY + 0.5f * density
-                    fillPaint.color = Color.argb((segAlpha * 255f).toInt(), 255, 84, 112)
-                    barPath.reset()
-                    barPath.moveTo(bx + skew, bt)
-                    barPath.lineTo(bx + skew + barW, bt)
-                    barPath.lineTo(bx + barW, bb)
-                    barPath.lineTo(bx, bb)
-                    barPath.close()
-                    canvas.drawPath(barPath, fillPaint)
-                }
-
-                // 300% 闪烁
-                val pctA = if (tSec < 0.58f) {
-                    0.28f
-                } else {
-                    val pp = ((tSec - 0.58f) / 0.50f).coerceIn(0f, 1f)
-                    if (pp < 0.25f || (pp in 0.50f..0.75f)) 1f else 0.35f
-                }
-                monoPaint.textAlign = Paint.Align.LEFT
-                monoPaint.color = Color.argb((sysAlpha * pctA * 255f).toInt(), 255, 255, 255)
-                canvas.drawText("300%", startBarX + totalBarsW + 9f * density, rowY, monoPaint)
-                monoPaint.textAlign = Paint.Align.CENTER
-            }
-
-            // l3
-            if (tSec >= 0.56f) {
-                monoPaint.color = Color.argb((sysAlpha * 245f).toInt(), 255, 255, 255)
-                canvas.drawText("PERFORMANCE ··· ENGAGED", cx, topY + 34f * density, monoPaint)
-            }
-        }
-
-        // 8. 阶段③ 主标题横幅砸入 + 红白双切片残像 + 「信号切断」收尾
-        if (p in 0.24f..0.97f) {
-            var titleAlpha = 1f
-            var titleScaleX = 1f
-            var titleScaleY = 1f
-            var titleShiftX = 0f
-            var titleSkew = 0f
-            when {
-                p < 0.29f -> {
-                    val k = (p - 0.24f) / 0.05f
-                    titleAlpha = k
-                    titleScaleX = 1.50f - 0.53f * k
-                    titleScaleY = titleScaleX
-                }
-                p < 0.33f -> {
-                    val k = (p - 0.29f) / 0.04f
-                    titleScaleX = 0.97f + 0.04f * k
-                    titleScaleY = titleScaleX
-                }
-                p < 0.36f -> {
-                    val k = (p - 0.33f) / 0.03f
-                    titleScaleX = 1.01f - 0.01f * k
-                    titleScaleY = titleScaleX
-                }
-                p < 0.84f -> {
-                    // 高频微抖（0.64s..1.44s）
-                    if (tSec in 0.64f..1.44f) {
-                        val sp = (tSec - 0.64f) / 0.80f
-                        val mag = (1f - sp) * 2.2f * density
-                        titleShiftX = if (((sp * 16f).toInt() and 1) == 0) -mag else mag
-                    }
-                }
-                else -> {
-                    // 信号切断式撕裂闪烁收尾（84%..96.5%）
-                    when {
-                        p < 0.865f -> { titleShiftX = 7f * density; titleSkew = -0.14f }
-                        p < 0.885f -> { titleShiftX = -9f * density; titleAlpha = 0.92f }
-                        p < 0.895f -> { titleAlpha = 0.20f }
-                        p < 0.915f -> { titleShiftX = 4f * density; titleScaleY = 0.88f }
-                        p < 0.930f -> { titleShiftX = -4f * density }
-                        p < 0.942f -> { titleAlpha = 0f }
-                        p < 0.960f -> { titleAlpha = 0.88f; titleShiftX = 12f * density; titleScaleY = 0.55f }
-                        else -> { titleAlpha = 0f }
-                    }
-                }
-            }
-
-            if (titleAlpha > 0.01f) {
-                val ts = canvas.save()
-                canvas.translate(cx + titleShiftX, cy)
-                canvas.scale(titleScaleX, titleScaleY)
-                if (titleSkew != 0f) canvas.skew(titleSkew, 0f)
-
-                val bandHalfH = 42f * density
-                // 横幅暗底 + 上下细红渐隐分割线
-                fillPaint.shader = bannerShader
-                fillPaint.alpha = (titleAlpha * 245f).toInt()
-                canvas.drawRect(-cx - 24f * density, -bandHalfH, cx + 24f * density, bandHalfH, fillPaint)
-                fillPaint.shader = null
-                val lineGrad = LinearGradient(
-                    -w * 0.45f, 0f, w * 0.45f, 0f,
-                    intArrayOf(
-                        Color.argb(0, 255, 90, 100),
-                        Color.argb((titleAlpha * 225f).toInt(), 255, 90, 100),
-                        Color.argb((titleAlpha * 225f).toInt(), 255, 90, 100),
-                        Color.argb(0, 255, 90, 100)
-                    ),
-                    floatArrayOf(0f, 0.22f, 0.78f, 1f),
-                    Shader.TileMode.CLAMP
-                )
-                fillPaint.shader = lineGrad
-                fillPaint.alpha = 255
-                canvas.drawRect(-w * 0.45f, -bandHalfH, w * 0.45f, -bandHalfH + 1.3f * density, fillPaint)
-                canvas.drawRect(-w * 0.45f, bandHalfH - 1.3f * density, w * 0.45f, bandHalfH, fillPaint)
-                fillPaint.shader = null
-
-                val heroSize = (if (w < 380f * density) 32f else 40f) * spScale
-                val heroText = "OVERDRIVE"
-                textPaint.typeface = titleTypeface
-                textPaint.textSize = heroSize
-                textPaint.letterSpacing = 0.12f
-                val heroY = -2f * density
-
-                // 外层红晕底字（低开销双叠影代替 BlurMaskFilter）
-                textPaint.color = Color.argb((titleAlpha * 115f).toInt(), 239, 68, 68)
-                canvas.drawText(heroText, 0f, heroY + 2f * density, textPaint)
-                // 主体白字
-                textPaint.color = Color.argb((titleAlpha * 255f).toInt(), 255, 255, 255)
-                canvas.drawText(heroText, 0f, heroY, textPaint)
-
-                // 红白双切片残像（与主字同一时钟，绝不卡死）
-                val sliceOffA = computeSliceOffsetA(p)
-                val sliceOffB = computeSliceOffsetB(p)
-                if (sliceOffA.alpha > 0.01f) {
-                    val sa = canvas.save()
-                    canvas.clipRect(-w * 0.5f, heroY - heroSize * 0.76f, w * 0.5f, heroY - heroSize * 0.34f)
-                    textPaint.color = Color.argb((sliceOffA.alpha * 255f).toInt(), 255, 84, 112)
-                    canvas.drawText(heroText, sliceOffA.dx * density, heroY, textPaint)
-                    canvas.restoreToCount(sa)
-                }
-                if (sliceOffB.alpha > 0.01f) {
-                    val sb = canvas.save()
-                    canvas.clipRect(-w * 0.5f, heroY - heroSize * 0.32f, w * 0.5f, heroY + heroSize * 0.04f)
-                    textPaint.color = Color.argb((sliceOffB.alpha * 255f).toInt(), 255, 255, 255)
-                    canvas.drawText(heroText, sliceOffB.dx * density, heroY, textPaint)
-                    canvas.restoreToCount(sb)
-                }
-
-                // 副标题
-                val subAlpha = when {
-                    p < 0.30f -> 0f
-                    p < 0.38f -> (p - 0.30f) / 0.08f
-                    p < 0.88f -> 1f
-                    else -> ((1f - p) / 0.12f).coerceIn(0f, 1f)
-                }
-                textPaint.letterSpacing = 0.28f
-                textPaint.textSize = 10.5f * spScale
-                textPaint.typeface = Typeface.create(Typeface.SANS_SERIF, Typeface.BOLD)
-                textPaint.color = Color.argb((subAlpha * 245f).toInt(), 255, 228, 230)
-                canvas.drawText("MAX OUTPUT · 300%", 0f, 22f * density, textPaint)
-                textPaint.letterSpacing = 0f
-
-                canvas.restoreToCount(ts)
-            }
-        }
-
-        // 9. 四角 HUD 角标外侧锁定回位（0.70s..1.25s）
-        if (tSec >= 0.70f && p < 0.94f) {
-            val lp = ((tSec - 0.70f) / 0.55f).coerceIn(0f, 1f)
-            val lockScale = when {
-                lp < 0.70f -> 1.60f - 0.68f * (lp / 0.70f)
-                else -> 0.92f + 0.08f * ((lp - 0.70f) / 0.30f)
-            }
-            val lockAlpha = if (p > 0.84f) (0.94f - p) / 0.10f else min(1f, lp / 0.45f)
-            val hs = canvas.save()
-            canvas.translate(cx, cy)
-            canvas.scale(lockScale, lockScale)
-            strokePaint.strokeWidth = 2.2f * density
-            strokePaint.color = Color.argb((lockAlpha.coerceIn(0f, 1f) * 235f).toInt(), 248, 113, 113)
-            val hw = w * 0.44f
-            val hh = h * 0.42f
-            val bl = 20f * density
-            canvas.drawLine(-hw, -hh, -hw + bl, -hh, strokePaint)
-            canvas.drawLine(-hw, -hh, -hw, -hh + bl, strokePaint)
-            canvas.drawLine(hw, -hh, hw - bl, -hh, strokePaint)
-            canvas.drawLine(hw, -hh, hw, -hh + bl, strokePaint)
-            canvas.drawLine(-hw, hh, -hw + bl, hh, strokePaint)
-            canvas.drawLine(-hw, hh, -hw, hh - bl, strokePaint)
-            canvas.drawLine(hw, hh, hw - bl, hh, strokePaint)
-            canvas.drawLine(hw, hh, hw, hh - bl, strokePaint)
-            canvas.restoreToCount(hs)
-        }
+        drawSpeedLines(canvas, w, h, p, 0.23f)
+        drawRadialParticles(canvas, w, h, cx, cy, p, 0.23f, pixelSquares = false)
+        drawSysReadout(canvas, h, cx, cy, p)
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.24f, 0.33f, true, boldItalicTf, false)
+        drawCornerHudLock(canvas, w, h, cx, cy, p, false)
     }
 
-    private fun drawShockRing(canvas: Canvas, cx: Float, cy: Float, elapsedSec: Float, durSec: Float) {
-        if (elapsedSec !in 0f..durSec) return
-        val k = elapsedSec / durSec
-        val eased = 1f - (1f - k) * (1f - k) * (1f - k)
-        val radius = 60f * density * (0.15f + 6.35f * eased)
-        val alpha = ((1f - k) * 230f).toInt().coerceIn(0, 255)
-        strokePaint.strokeWidth = 2.2f * density
-        strokePaint.color = Color.argb(alpha, 255, 150, 155)
-        canvas.drawCircle(cx, cy, radius, strokePaint)
-        strokePaint.strokeWidth = 6f * density
-        strokePaint.color = Color.argb((alpha * 0.30f).toInt(), 255, 70, 100)
-        canvas.drawCircle(cx, cy, radius, strokePaint)
-    }
-
-    private data class SliceState(val alpha: Float, val dx: Float)
-
-    private fun computeSliceOffsetA(p: Float): SliceState = when {
-        p < 0.258f -> SliceState(0f, 0f)
-        p < 0.311f -> SliceState(0.88f, -10f)
-        p < 0.363f -> SliceState(0.82f, 8f)
-        p < 0.416f -> SliceState(0.75f, -6f)
-        p < 0.468f -> SliceState(0.60f, 4f)
-        p < 0.560f -> SliceState(0.32f, -3f)
-        p < 0.842f -> SliceState(0f, 0f)
-        p < 0.877f -> SliceState(0.95f, -16f)
-        p < 0.912f -> SliceState(0.92f, 14f)
-        p < 0.948f -> SliceState(0.75f, -22f)
-        p < 0.968f -> SliceState(0.85f, 9f)
-        else -> SliceState(0f, 0f)
-    }
-
-    private fun computeSliceOffsetB(p: Float): SliceState = when {
-        p < 0.275f -> SliceState(0f, 0f)
-        p < 0.328f -> SliceState(0.80f, 8f)
-        p < 0.380f -> SliceState(0.72f, -7f)
-        p < 0.433f -> SliceState(0.62f, 5f)
-        p < 0.485f -> SliceState(0.45f, -4f)
-        p < 0.580f -> SliceState(0.24f, 2f)
-        p < 0.842f -> SliceState(0f, 0f)
-        p < 0.877f -> SliceState(0.85f, 14f)
-        p < 0.912f -> SliceState(0.85f, -18f)
-        p < 0.948f -> SliceState(0.90f, 10f)
-        p < 0.968f -> SliceState(0.60f, -12f)
-        else -> SliceState(0f, 0f)
-    }
-
-    private fun drawGreenEcoBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+    private fun drawSlashBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
         val cx = w * 0.5f
         val cy = h * 0.48f
-        val envelope = when {
-            p < 0.22f -> DecelerateInterpolator(1.6f).getInterpolation(p / 0.22f)
-            p < 0.70f -> 1f
-            else -> (1f - (p - 0.70f) / 0.30f).coerceIn(0f, 1f)
+        drawScrim(canvas, w, h, computeScrimAlpha(p))
+        drawGridMesh(canvas, w, h, cx, cy, p, 0.16f, pixelRect = false)
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        for (i in 0..1) {
+            val sp = (p - (0.06f + i * 0.10f)) / 0.34f
+            if (sp !in 0f..1f) continue
+            val sa = sin(sp * PI).toFloat().coerceIn(0f, 1f) * glow
+            val ss = canvas.save()
+            canvas.translate(cx, cy)
+            canvas.rotate(if (i == 0) -26f else 18f)
+            val thick = (if (i == 0) 20f else 10f) * density * (1f - sp * 0.65f)
+            val span = maxOf(w, h) * 1.4f
+            val curLen = span * DecelerateInterpolator(1.5f).getInterpolation(min(1f, sp * 1.4f))
+            fillPaint.color = ModeFxConstants.withAlpha(spec.secondaryColor, sa * 0.45f)
+            canvas.drawRect(-curLen * 0.5f, -thick * 1.4f, curLen * 0.5f, thick * 1.4f, fillPaint)
+            fillPaint.color = ModeFxConstants.withAlpha(spec.coreColor, sa * 0.95f)
+            canvas.drawRect(-curLen * 0.5f, -thick * 0.35f, curLen * 0.5f, thick * 0.35f, fillPaint)
+            canvas.restoreToCount(ss)
         }
-
-        // 1. 柔和翠绿薄雾底幕（不刺眼、不闪烁）
-        fillPaint.shader = scrimShader
-        fillPaint.alpha = (envelope * 225f).toInt()
-        canvas.drawRect(0f, 0f, w, h, fillPaint)
-        fillPaint.shader = null
-        fillPaint.alpha = 255
-
-        // 2. 中心柔光晕呼吸
-        fillPaint.shader = ecoAuraShader
-        fillPaint.alpha = (envelope * 220f).toInt()
-        canvas.drawCircle(cx, cy, min(w, h) * 0.56f, fillPaint)
-        fillPaint.shader = null
-        fillPaint.alpha = 255
-
-        // 3. 双层缓慢水波涟漪
-        drawEcoRipple(canvas, cx, cy, p / 0.82f, min(w, h) * 0.46f)
-        drawEcoRipple(canvas, cx, cy, (p - 0.16f) / 0.82f, min(w, h) * 0.54f)
-
-        // 4. 8 颗缓慢上浮的露珠光点
-        for (d in ecoDrops) {
-            val lt = (p - d.delay) / 0.84f
-            if (lt !in 0f..1f) continue
-            val da = sin(lt * PI).toFloat().coerceIn(0f, 1f)
-            val dx = w * d.xRatio + sin(lt * 2.0 * PI).toFloat() * 10f * density
-            val dy = h * d.yStartRatio - d.riseDp * density * lt
-            val rr = d.rDp * density
-            fillPaint.color = Color.argb((da * 135f).toInt(), 110, 231, 183)
-            canvas.drawCircle(dx, dy, rr * 1.9f, fillPaint)
-            fillPaint.color = Color.argb((da * 215f).toInt(), 209, 250, 229)
-            canvas.drawCircle(dx, dy, rr * 0.72f, fillPaint)
-        }
-
-        // 5. 四角纤细柔和护角
-        strokePaint.strokeWidth = 1.6f * density
-        strokePaint.color = Color.argb(
-            (envelope * (if (isLightMode) 165f else 190f)).toInt(),
-            if (isLightMode) 5 else 110,
-            if (isLightMode) 150 else 231,
-            if (isLightMode) 105 else 183
-        )
-        val inset = 22f * density
-        val bl = 16f * density
-        canvas.drawLine(inset, inset, inset + bl, inset, strokePaint)
-        canvas.drawLine(inset, inset, inset, inset + bl, strokePaint)
-        canvas.drawLine(w - inset, inset, w - inset - bl, inset, strokePaint)
-        canvas.drawLine(w - inset, inset, w - inset, inset + bl, strokePaint)
-        canvas.drawLine(inset, h - inset, inset + bl, h - inset, strokePaint)
-        canvas.drawLine(inset, h - inset, inset, h - inset - bl, strokePaint)
-        canvas.drawLine(w - inset, h - inset, w - inset - bl, h - inset, strokePaint)
-        canvas.drawLine(w - inset, h - inset, w - inset, h - inset - bl, strokePaint)
-
-        // 6. 极简留白中心标题与水平展开细线
-        val textA = when {
-            p < 0.14f -> 0f
-            p < 0.34f -> (p - 0.14f) / 0.20f
-            p < 0.72f -> 1f
-            else -> ((1f - p) / 0.28f).coerceIn(0f, 1f)
-        }
-        if (textA > 0.01f) {
-            val lineHalf = (64f * density) * envelope
-            strokePaint.strokeWidth = 1.2f * density
-            strokePaint.color = Color.argb(
-                (textA * 185f).toInt(),
-                if (isLightMode) 5 else 110,
-                if (isLightMode) 150 else 231,
-                if (isLightMode) 105 else 183
-            )
-            canvas.drawLine(cx - lineHalf, cy + 4f * density, cx + lineHalf, cy + 4f * density, strokePaint)
-
-            textPaint.typeface = ecoTitleTypeface
-            textPaint.textSize = 26f * spScale
-            textPaint.letterSpacing = 0.26f
-            textPaint.color = if (isLightMode) {
-                Color.argb((textA * 245f).toInt(), 6, 95, 70)
-            } else {
-                Color.argb((textA * 250f).toInt(), 220, 252, 231)
-            }
-            canvas.drawText("ECO MODE", cx, cy - 8f * density, textPaint)
-
-            textPaint.textSize = 10.5f * spScale
-            textPaint.letterSpacing = 0.30f
-            textPaint.color = if (isLightMode) {
-                Color.argb((textA * 220f).toInt(), 4, 120, 87)
-            } else {
-                Color.argb((textA * 225f).toInt(), 167, 243, 208)
-            }
-            canvas.drawText("QUIET · SAVING", cx, cy + 23f * density, textPaint)
-            textPaint.letterSpacing = 0f
-        }
+        drawRadialParticles(canvas, w, h, cx, cy, p, 0.18f, pixelSquares = false)
+        drawSpeedLines(canvas, w, h, p, 0.20f)
+        drawSysReadout(canvas, h, cx, cy, p)
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.18f, 0.29f, true, boldItalicTf, false)
+        drawCornerHudLock(canvas, w, h, cx, cy, p, false)
     }
 
-    private fun drawEcoRipple(canvas: Canvas, cx: Float, cy: Float, rawProgress: Float, maxRadius: Float) {
-        if (rawProgress !in 0f..1f) return
-        val eased = 1f - (1f - rawProgress) * (1f - rawProgress)
-        val radius = 24f * density + (maxRadius - 24f * density) * eased
-        val alpha = (sin(rawProgress * PI).toFloat() * (if (isLightMode) 140f else 170f)).toInt().coerceIn(0, 255)
-        strokePaint.strokeWidth = 1.6f * density
-        strokePaint.color = if (isLightMode) {
-            Color.argb(alpha, 5, 150, 105)
-        } else {
-            Color.argb(alpha, 110, 231, 183)
+    private fun drawPixelBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.48f
+        drawScrim(canvas, w, h, computeScrimAlpha(p))
+        drawGridMesh(canvas, w, h, cx, cy, p, 0.08f, pixelRect = true)
+        for (i in 0 until spec.ringCount.coerceIn(0, 4)) {
+            val rp = (p - (0.14f + i * 0.10f)) / 0.42f
+            if (rp !in 0f..1f) continue
+            val half = 36f * density + min(w, h) * 0.52f * rp
+            strokePaint.strokeWidth = 3f * density
+            strokePaint.color = ModeFxConstants.withAlpha(if (i % 2 == 0) spec.primaryColor else spec.coreColor, (1f - rp) * 0.92f)
+            canvas.drawRect(cx - half, cy - half * 0.72f, cx + half, cy + half * 0.72f, strokePaint)
         }
-        canvas.drawCircle(cx, cy, radius, strokePaint)
+        drawRadialParticles(canvas, w, h, cx, cy, p, 0.16f, pixelSquares = true)
+        drawSysReadout(canvas, h, cx, cy, p)
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.18f, 0.28f, true, Typeface.MONOSPACE, false)
+        drawCornerHudLock(canvas, w, h, cx, cy, p, false)
+    }
+
+    private fun drawInkBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.48f
+        val env = computeScrimAlpha(p)
+        drawScrim(canvas, w, h, env)
+        val blotBase = min(w, h) * 0.48f
+        val inkColor = if (isLightMode) ModeFxConstants.darken(spec.scrimColor, 0.85f) else spec.secondaryColor
+        for (i in 0..3) {
+            val bp = (p - i * 0.05f) / 0.72f
+            if (bp !in 0f..1f) continue
+            val e = DecelerateInterpolator(1.8f).getInterpolation(bp)
+            val ox = cos(i * 1.7 + 0.5).toFloat() * 34f * density * e
+            val oy = sin(i * 1.9).toFloat() * 24f * density * e
+            fillPaint.color = ModeFxConstants.withAlpha(inkColor, (1f - bp * 0.72f) * env * 0.22f)
+            canvas.drawCircle(cx + ox, cy + oy, blotBase * (0.28f + 0.65f * e), fillPaint)
+        }
+        val stampA = when {
+            p < 0.22f -> 0f
+            p < 0.36f -> (p - 0.22f) / 0.14f
+            p < 0.80f -> 1f
+            else -> ((1f - p) / 0.20f).coerceIn(0f, 1f)
+        }
+        if (stampA > 0.01f) {
+            val sx = cx + 68f * density
+            val sy = cy - 42f * density
+            val sr = 11f * density
+            strokePaint.strokeWidth = 1.8f * density
+            strokePaint.color = ModeFxConstants.withAlpha(spec.primaryColor, stampA * 0.92f)
+            canvas.drawRect(sx - sr, sy - sr, sx + sr, sy + sr, strokePaint)
+            fillPaint.color = ModeFxConstants.withAlpha(spec.primaryColor, stampA * 0.22f)
+            canvas.drawRect(sx - sr, sy - sr, sx + sr, sy + sr, fillPaint)
+        }
+        drawRadialParticles(canvas, w, h, cx, cy, p, 0.18f, pixelSquares = false)
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.16f, 0.30f, false, serifTf, isLightMode)
+        drawCornerHudLock(canvas, w, h, cx, cy, p, isLightMode)
+    }
+
+    private fun drawAuroraBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.48f
+        val env = computeScrimAlpha(p)
+        drawScrim(canvas, w, h, env)
+        val glow = spec.glowStrength.coerceIn(0f, 2f)
+        for (band in 0..2) {
+            val col = when (band) { 0 -> spec.primaryColor; 1 -> spec.secondaryColor; else -> spec.coreColor }
+            val baseY = cy + (band - 1) * 52f * density
+            val amp = (20f + band * 12f) * density
+            val phase = p * 5.2f * spec.speedScale.coerceIn(0.3f, 3f) + band * 1.6f
+            barPath.reset()
+            val step = (w / 14f).coerceAtLeast(16f)
+            var x = 0f
+            barPath.moveTo(0f, baseY + sin(phase).toFloat() * amp)
+            while (x <= w + step) {
+                barPath.lineTo(x, baseY + sin(x / w * 4.5 + phase).toFloat() * amp)
+                x += step
+            }
+            strokePaint.strokeWidth = (28f - band * 6f) * density
+            strokePaint.color = ModeFxConstants.withAlpha(col, env * (if (isLightMode) 0.18f else 0.24f) * glow)
+            canvas.drawPath(barPath, strokePaint)
+        }
+        drawFloatingDrops(canvas, w, h, p, env)
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.14f, 0.32f, false, cleanTf, isLightMode)
+        drawCornerHudLock(canvas, w, h, cx, cy, p, isLightMode)
+    }
+
+    private fun drawRippleBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.48f
+        val env = (when {
+            p < 0.22f -> DecelerateInterpolator(1.6f).getInterpolation(p / 0.22f)
+            p < 0.72f -> 1f
+            else -> (1f - (p - 0.72f) / 0.28f).coerceIn(0f, 1f)
+        } * spec.scrimOpacity).coerceIn(0f, 1f)
+        drawScrim(canvas, w, h, env * 0.9f)
+        fillPaint.shader = flashShader
+        fillPaint.alpha = (env * 165f).toInt()
+        canvas.drawCircle(cx, cy, min(w, h) * 0.58f, fillPaint)
+        fillPaint.shader = null
+        fillPaint.alpha = 255
+        for (i in 0 until spec.ringCount.coerceIn(0, 4)) {
+            val rp = (p - i * 0.14f) / 0.80f
+            if (rp !in 0f..1f) continue
+            val eased = 1f - (1f - rp) * (1f - rp)
+            val radius = 24f * density + (min(w, h) * (0.44f + i * 0.08f) - 24f * density) * eased
+            val a = sin(rp * PI).toFloat() * (if (isLightMode) 0.55f else 0.68f) * spec.glowStrength.coerceIn(0f, 2f)
+            strokePaint.strokeWidth = 1.6f * density
+            strokePaint.color = ModeFxConstants.withAlpha(if (isLightMode) spec.primaryColor else spec.secondaryColor, a)
+            canvas.drawCircle(cx, cy, radius, strokePaint)
+        }
+        drawFloatingDrops(canvas, w, h, p, env)
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.14f, 0.34f, false, cleanTf, isLightMode)
+        drawCornerHudLock(canvas, w, h, cx, cy, p, isLightMode)
+    }
+
+    private fun drawMinimalBurst(canvas: Canvas, w: Float, h: Float, p: Float) {
+        val cx = w * 0.5f
+        val cy = h * 0.48f
+        val env = computeScrimAlpha(p)
+        drawScrim(canvas, w, h, env * 0.75f)
+        if (spec.ringCount > 0) {
+            val rp = (p / 0.72f).coerceIn(0f, 1f)
+            val radius = 32f * density + min(w, h) * 0.36f * DecelerateInterpolator(1.7f).getInterpolation(rp)
+            strokePaint.strokeWidth = 1.4f * density
+            strokePaint.color = ModeFxConstants.withAlpha(if (isLightMode) spec.primaryColor else spec.coreColor, sin(rp * PI).toFloat() * 0.72f)
+            canvas.drawCircle(cx, cy, radius, strokePaint)
+        }
+        drawTitleWithExit(canvas, w, h, cx, cy, p, 0.12f, 0.28f, false, cleanTf, isLightMode)
+    }
+
+    private fun drawFloatingDrops(canvas: Canvas, w: Float, h: Float, p: Float, env: Float) {
+        if (!spec.showParticles || spec.particleCount <= 0) return
+        val cnt = min(20, spec.particleCount)
+        val pSz = spec.particleSize.coerceIn(0.4f, 2.5f)
+        for (i in 0 until cnt) {
+            val delay = (i % 5) * 0.045f
+            val lt = (p - delay) / 0.84f
+            if (lt !in 0f..1f) continue
+            val da = sin(lt * PI).toFloat().coerceIn(0f, 1f) * env
+            val xRatio = ((i * 31 + 14) % 86 + 7) / 100f
+            val dx = w * xRatio + sin(lt * 2.0 * PI + i).toFloat() * 10f * density
+            val dy = h * (0.62f + (i % 3) * 0.08f) - (85f + (i % 4) * 18f) * density * lt
+            val rr = (1.9f + (i % 3) * 0.5f) * density * pSz
+            fillPaint.color = ModeFxConstants.withAlpha(spec.secondaryColor, da * 0.52f)
+            canvas.drawCircle(dx, dy, rr * 1.9f, fillPaint)
+            fillPaint.color = ModeFxConstants.withAlpha(spec.coreColor, da * 0.84f)
+            canvas.drawCircle(dx, dy, rr * 0.72f, fillPaint)
+        }
     }
 }

@@ -467,10 +467,11 @@ object ConsoleThemeStore {
         if (parsed != null) {
             pal = ConsoleThemePalette.applyColorOverrides(pal, parsed.colorsForMode(isDark))
             val resolvedBackdrop = parsed.backdropForMode(isDark)
-            if (parsed.layout != null || resolvedBackdrop != null) {
+            if (parsed.layout != null || resolvedBackdrop != null || parsed.effects != null) {
                 pal = pal.copy(
                     layoutConfig = parsed.layout,
-                    backdropConfig = resolvedBackdrop
+                    backdropConfig = resolvedBackdrop,
+                    effectsConfig = parsed.effects
                 )
             }
         }

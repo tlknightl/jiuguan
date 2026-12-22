@@ -1134,7 +1134,145 @@
                     android:layout_marginStart="44dp"
                     android:layout_marginEnd="14dp" />
 
-                <!-- 5. 检查更新 -->
+                <!-- 5. 模式特效总开关（控制性能/省电模式爆发与常驻氛围特效，长按可预览） -->
+                <LinearLayout
+                    android:id="@+id/rowModeFxToggle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:minHeight="50dp"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingTop="10dp"
+                    android:paddingEnd="14dp"
+                    android:paddingBottom="10dp">
+
+                    <ImageView
+                        android:id="@+id/ivRowModeFx"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_console_perf" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvRowModeFxTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:maxLines="1"
+                            android:text="模式特效"
+                            android:textSize="13.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvRowModeFxSummary"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="1dp"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:text="性能/省电切换过场与常驻氛围"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <View
+                        android:id="@+id/dotRowModeFx"
+                        android:layout_width="6dp"
+                        android:layout_height="6dp"
+                        android:layout_marginEnd="6dp" />
+
+                    <TextView
+                        android:id="@+id/tvRowModeFxStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="已开启"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/divRow5"
+                    android:layout_width="match_parent"
+                    android:layout_height="1px"
+                    android:layout_marginStart="44dp"
+                    android:layout_marginEnd="14dp" />
+
+                <!-- 5.5 减少动态效果（防卡顿：仅保留静态配色与细框，停掉全部循环与爆发动画） -->
+                <LinearLayout
+                    android:id="@+id/rowReduceMotionToggle"
+                    android:layout_width="match_parent"
+                    android:layout_height="wrap_content"
+                    android:clickable="true"
+                    android:focusable="true"
+                    android:gravity="center_vertical"
+                    android:minHeight="50dp"
+                    android:orientation="horizontal"
+                    android:paddingStart="14dp"
+                    android:paddingTop="10dp"
+                    android:paddingEnd="14dp"
+                    android:paddingBottom="10dp">
+
+                    <ImageView
+                        android:id="@+id/ivRowReduceMotion"
+                        android:layout_width="18dp"
+                        android:layout_height="18dp"
+                        android:src="@drawable/ic_console_tune" />
+
+                    <LinearLayout
+                        android:layout_width="0dp"
+                        android:layout_height="wrap_content"
+                        android:layout_marginStart="12dp"
+                        android:layout_weight="1"
+                        android:orientation="vertical">
+
+                        <TextView
+                            android:id="@+id/tvRowReduceMotionTitle"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:maxLines="1"
+                            android:text="关闭动态特效（防卡顿）"
+                            android:textSize="13.5sp" />
+
+                        <TextView
+                            android:id="@+id/tvRowReduceMotionSummary"
+                            android:layout_width="match_parent"
+                            android:layout_height="wrap_content"
+                            android:layout_marginTop="1dp"
+                            android:ellipsize="end"
+                            android:maxLines="1"
+                            android:text="仅保留静态配色与描边，不跑动画"
+                            android:textSize="11.5sp" />
+                    </LinearLayout>
+
+                    <View
+                        android:id="@+id/dotRowReduceMotion"
+                        android:layout_width="6dp"
+                        android:layout_height="6dp"
+                        android:layout_marginEnd="6dp" />
+
+                    <TextView
+                        android:id="@+id/tvRowReduceMotionStatus"
+                        android:layout_width="wrap_content"
+                        android:layout_height="wrap_content"
+                        android:maxLines="1"
+                        android:text="已关闭"
+                        android:textSize="11.5sp" />
+                </LinearLayout>
+
+                <View
+                    android:id="@+id/divRow6"
+                    android:layout_width="match_parent"
+                    android:layout_height="1px"
+                    android:layout_marginStart="44dp"
+                    android:layout_marginEnd="14dp" />
+
+                <!-- 6. 检查更新 -->
                 <LinearLayout
                     android:id="@+id/rowUpdateSettings"
                     android:layout_width="match_parent"
