@@ -91,6 +91,8 @@ object ModeFxConstants {
             (Color.blue(color) + (255 - Color.blue(color)) * r).toInt().coerceIn(0, 255)
         )
     }
+
+    val GREEN_MAIN = Color.argb(255, 16, 185, 129)
 }
 
 /**
