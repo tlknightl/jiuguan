@@ -5371,7 +5371,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             tvPerfModeTitle.text = perfSpec.cardTitle.ifEmpty { getString(R.string.perf_mode_title) }
             tvPerfModeTitle.setTextColor(if (perfOn) perfAccentColor else palette.textPrimary)
             tvPerfModeSubtitle.text = if (perfOn) {
-                perfSpec.cardSubOn.ifEmpty { "${perfSpec.heroTitle.ifEmpty { "OVERDRIVE" }} · 高刷与特效已激活" }
+                perfSpec.cardSubOn.ifEmpty { "${perfSpec.heroTitle.ifEmpty { "TURBO ON" }} · 高刷与特效已激活" }
             } else {
                 perfSpec.cardSubOff.ifEmpty { "高刷解锁 · 去模糊 · 长按预览特效" }
             }
