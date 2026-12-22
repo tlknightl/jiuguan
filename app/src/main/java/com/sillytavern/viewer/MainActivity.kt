@@ -43,6 +43,7 @@ import android.os.VibrationEffect
 import android.os.Vibrator
 import android.os.VibratorManager
 import android.provider.MediaStore
+import android.provider.OpenableColumns
 import android.provider.Settings
 import android.text.InputType
 import android.text.SpannableString
@@ -151,9 +152,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_EYE_CARE_ENABLED = "eye_care_enabled"
         private const val KEY_EYE_CARE_TONE = "eye_care_tone"
         private const val KEY_EYE_CARE_INTENSITY = "eye_care_intensity"
+        private const val KEY_EYE_CARE_CUSTOM_COLOR = "eye_care_custom_color"
+        private const val KEY_EASTER_SEQ_INDEX = "easter_seq_index"
         private const val KEY_MODE_FX_ENABLED = "mode_fx_enabled"
         private const val KEY_REDUCE_MOTION = "reduce_motion_static_fx"
-        private const val EYE_CARE_DEFAULT_INTENSITY = 35
+        private const val EYE_CARE_DEFAULT_INTENSITY = 32
         private const val EYE_CARE_OVERLAY_TAG = "st_eye_care_overlay"
 
         // 设置面板深浅色主题模式（0=跟随系统，1=浅色，2=深色）与外观风格
@@ -161,6 +164,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         private const val KEY_CONSOLE_STYLE = "console_style"
         private const val KEY_CUSTOM_COLORS_JSON = "custom_console_colors_json"
         private const val KEY_IMPORTED_THEME_JSON = "imported_console_theme_json"
+        private const val KEY_USER_FONT_NAME = "user_custom_font_name"
+        private const val KEY_USER_FONT_STYLE = "user_custom_font_style"
+        private const val KEY_USER_FONT_GLOBAL = "user_custom_font_global"
         private const val THEME_FOLLOW_SYSTEM = 0
         private const val THEME_LIGHT = 1
         private const val THEME_DARK = 2
@@ -367,6 +373,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
     private var isReduceMotionCached = false
     private var eyeCareToneCached = ModeFxConstants.EYE_TONE_AMBER
     private var eyeCareIntensityCached = EYE_CARE_DEFAULT_INTENSITY
+    private var eyeCareCustomColorOverride: Int? = null
+    private var easterRotateRunnable: Runnable? = null
 
     // 原生模式特效与多窗口护眼滤镜跟踪（均完全点击穿透，不占 WebView 主线程）
     private val eyeCareOverlays = mutableListOf<WeakReference<View>>()
@@ -486,7 +494,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         try {
             var tooLarge = false
             val rawBytes = contentResolver.openInputStream(uri)?.use { stream ->
-                val maxBytes = 512 * 1024
+                val maxBytes = 4 * 1024 * 1024
                 val buffer = ByteArray(maxBytes + 1)
                 var total = 0
                 while (total <= maxBytes) {
@@ -502,7 +510,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 }
             }
             if (tooLarge) {
-                Toast.makeText(this, "文件过大（上限 512KB）", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, "文件过大（上限 4MB）", Toast.LENGTH_SHORT).show()
                 return@registerForActivityResult
             }
             if (rawBytes == null) {
@@ -522,6 +530,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     return@registerForActivityResult
                 }
                 ConsoleThemeStore.setActiveSlot(prefs, updated.id)
+                applyPresetStatesIfConfigured(ConsoleThemeStore.buildPaletteForSlot(this, updated, isEffectiveDarkMode()))
                 Toast.makeText(this, "已替换：${updated.name}", Toast.LENGTH_SHORT).show()
             } else {
                 val slots = ConsoleThemeStore.loadSlots(this, prefs)
@@ -533,11 +542,83 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 slots.add(created)
                 ConsoleThemeStore.saveSlots(prefs, slots)
                 ConsoleThemeStore.setActiveSlot(prefs, created.id)
+                applyPresetStatesIfConfigured(ConsoleThemeStore.buildPaletteForSlot(this, created, isEffectiveDarkMode()))
                 Toast.makeText(this, "已导入：${created.name}", Toast.LENGTH_SHORT).show()
             }
             rebuild?.invoke()
         } catch (_: Exception) {
             Toast.makeText(this, "导入失败", Toast.LENGTH_SHORT).show()
+        }
+    }
+
+    private val userFontImportLauncher = registerForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        val rebuild = pendingThemeRebuildCallback
+        pendingThemeRebuildCallback = null
+        if (result.resultCode != Activity.RESULT_OK) return@registerForActivityResult
+        val uri = result.data?.data ?: return@registerForActivityResult
+        try {
+            val maxFontBytes = 16 * 1024 * 1024
+            var tooLarge = false
+            val targetFile = ConsoleThemePalette.userFontFile(this)
+            val tmpFile = File(targetFile.parentFile, "user_custom_font.tmp")
+            contentResolver.openInputStream(uri)?.use { input ->
+                tmpFile.outputStream().use { out ->
+                    val buf = ByteArray(16 * 1024)
+                    var total = 0
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n <= 0) break
+                        total += n
+                        if (total > maxFontBytes) {
+                            tooLarge = true
+                            break
+                        }
+                        out.write(buf, 0, n)
+                    }
+                    out.flush()
+                }
+            } ?: run {
+                Toast.makeText(this, "无法读取字体文件", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            if (tooLarge) {
+                tmpFile.delete()
+                Toast.makeText(this, "字体文件过大（上限 16MB）", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            val testTf = try { Typeface.createFromFile(tmpFile) } catch (_: Throwable) { null }
+            if (testTf == null || tmpFile.length() < 1024L) {
+                tmpFile.delete()
+                Toast.makeText(this, "不是有效的 TTF/OTF 字体文件", Toast.LENGTH_SHORT).show()
+                return@registerForActivityResult
+            }
+            if (targetFile.exists()) targetFile.delete()
+            if (!tmpFile.renameTo(targetFile)) {
+                tmpFile.copyTo(targetFile, overwrite = true)
+                tmpFile.delete()
+            }
+            ConsoleThemePalette.clearUserFontCache()
+            var displayName = "自定义字体"
+            try {
+                contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { c ->
+                    if (c.moveToFirst()) {
+                        val col = c.getColumnIndex(OpenableColumns.DISPLAY_NAME)
+                        if (col >= 0) displayName = c.getString(col)?.take(32) ?: displayName
+                    }
+                }
+            } catch (_: Exception) {
+            }
+            prefs.edit()
+                .putString(KEY_USER_FONT_NAME, displayName)
+                .putString(KEY_USER_FONT_STYLE, "custom")
+                .putBoolean(KEY_USER_FONT_GLOBAL, true)
+                .apply()
+            Toast.makeText(this, "已应用字体：$displayName", Toast.LENGTH_SHORT).show()
+            rebuild?.invoke()
+        } catch (_: Exception) {
+            Toast.makeText(this, "字体导入失败", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -633,6 +714,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isReduceMotionCached = prefs.getBoolean(KEY_REDUCE_MOTION, false)
         eyeCareToneCached = prefs.getInt(KEY_EYE_CARE_TONE, ModeFxConstants.EYE_TONE_AMBER)
         eyeCareIntensityCached = prefs.getInt(KEY_EYE_CARE_INTENSITY, EYE_CARE_DEFAULT_INTENSITY).coerceIn(0, 100)
+        eyeCareCustomColorOverride = if (prefs.contains(KEY_EYE_CARE_CUSTOM_COLOR)) {
+            prefs.getInt(KEY_EYE_CARE_CUSTOM_COLOR, 0)
+        } else null
         attachEyeCareOverlay(window)
         touchSlopPx = ViewConfiguration.get(this).scaledTouchSlop
         rootContainer = findViewById(R.id.rootContainer)
@@ -871,7 +955,93 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         if (customColors != null) {
             palette = ConsoleThemePalette.applyColorOverrides(palette, customColors)
         }
+        val userFontStyle = prefs.getString(KEY_USER_FONT_STYLE, "").orEmpty()
+        val userFontGlobal = prefs.getBoolean(KEY_USER_FONT_GLOBAL, true)
+        val userTf = ConsoleThemePalette.loadUserFontTypeface(this)
+        val effectiveCustomTf = palette.customFontTypeface ?: userTf
+        val shouldOverrideStyle = userFontStyle.isNotEmpty() && (userFontGlobal || palette.layoutConfig?.fontFamily == null)
+        if (shouldOverrideStyle) {
+            val baseLayout = palette.layoutConfig ?: ConsoleLayoutConfig()
+            palette = palette.copy(
+                layoutConfig = baseLayout.copy(fontFamily = userFontStyle),
+                customFontTypeface = if (userFontStyle == "custom") (userTf ?: palette.customFontTypeface) else effectiveCustomTf
+            )
+        } else if (palette.customFontTypeface == null && userTf != null && palette.layoutConfig?.fontFamily == "custom") {
+            palette = palette.copy(customFontTypeface = userTf)
+        }
         return palette
+    }
+
+    private fun applyPresetStatesIfConfigured(palette: ConsoleThemePalette) {
+        val ps = palette.layoutConfig?.presetStates ?: return
+        if (!ps.applyOnSelect) return
+        val ed = prefs.edit()
+        ps.keepScreenOn?.let {
+            ed.putBoolean(KEY_KEEP_SCREEN_ON, it)
+            applyKeepScreenOn(it)
+        }
+        ps.keepBgAlive?.let {
+            ed.putBoolean(KEY_KEEP_BG_ALIVE, it)
+            applyKeepBackgroundAlive(it, askBatteryOptimization = false)
+        }
+        ps.bgReplyNotify?.let {
+            ed.putBoolean(KEY_BG_REPLY_NOTIFY, it)
+            if (it) ensureReplyNotificationChannels() else cancelBackgroundReplyNotification()
+        }
+        ps.backInPageNav?.let { ed.putBoolean(KEY_BACK_IN_PAGE_NAV, it) }
+        var powerChanged = false
+        ps.perfMode?.let {
+            isPerfModeEnabledCached = it
+            ed.putBoolean(KEY_PERFORMANCE_MODE, it)
+            if (it) {
+                isPowerSaverEnabledCached = false
+                ed.putBoolean(KEY_POWER_SAVER_MODE, false)
+            }
+            powerChanged = true
+        }
+        ps.powerSaver?.let {
+            isPowerSaverEnabledCached = it
+            ed.putBoolean(KEY_POWER_SAVER_MODE, it)
+            if (it) {
+                isPerfModeEnabledCached = false
+                ed.putBoolean(KEY_PERFORMANCE_MODE, false)
+            }
+            KeepAliveService.setPowerSaver(it)
+            powerChanged = true
+        }
+        ps.pipKeepAlive?.let {
+            val pipVal = canUsePip() && it
+            isPipKeepAliveEnabledCached = pipVal
+            ed.putBoolean(KEY_PIP_KEEP_ALIVE, pipVal)
+            ed.putBoolean(KEY_PIP_USER_OPT_OUT, !pipVal)
+            ed.putBoolean(KEY_PIP_AUTO_BY_PERF, false)
+            if (pipVal) KeepAliveService.start(this, powerSaver = isPowerSaverEnabledCached)
+            updatePictureInPictureParams()
+        }
+        ps.eyeCare?.let {
+            isEyeCareEnabledCached = it
+            ed.putBoolean(KEY_EYE_CARE_ENABLED, it)
+        }
+        ps.eyeTone?.let {
+            eyeCareToneCached = it.coerceIn(0, 4)
+            ed.putInt(KEY_EYE_CARE_TONE, eyeCareToneCached)
+        }
+        ps.eyeIntensity?.let {
+            eyeCareIntensityCached = it.coerceIn(0, 100)
+            ed.putInt(KEY_EYE_CARE_INTENSITY, eyeCareIntensityCached)
+        }
+        ps.modeFx?.let {
+            isModeFxEnabledCached = it
+            ed.putBoolean(KEY_MODE_FX_ENABLED, it)
+        }
+        ps.reduceMotion?.let {
+            isReduceMotionCached = it
+            ed.putBoolean(KEY_REDUCE_MOTION, it)
+        }
+        ed.apply()
+        if (powerChanged) applyPowerModeState(injectWeb = true)
+        updateAllEyeCareOverlays()
+        updateGearModeVisual()
     }
 
     private fun applyConsoleTypography(root: View, palette: ConsoleThemePalette, vararg skipIds: Int) {
@@ -4039,20 +4209,26 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         } else {
             overlay.bringToFront()
         }
+        val palCfg = runCatching { getCurrentConsolePalette().eyeCareConfig }.getOrNull()
         val tintColor = ModeFxConstants.computeEyeCareColor(
             isEyeCareEnabledCached,
             eyeCareToneCached,
-            eyeCareIntensityCached
+            eyeCareIntensityCached,
+            palCfg,
+            eyeCareCustomColorOverride
         )
         overlay.setBackgroundColor(tintColor)
         overlay.visibility = if (tintColor == Color.TRANSPARENT) View.GONE else View.VISIBLE
     }
 
     private fun updateAllEyeCareOverlays() {
+        val palCfg = runCatching { getCurrentConsolePalette().eyeCareConfig }.getOrNull()
         val tintColor = ModeFxConstants.computeEyeCareColor(
             isEyeCareEnabledCached,
             eyeCareToneCached,
-            eyeCareIntensityCached
+            eyeCareIntensityCached,
+            palCfg,
+            eyeCareCustomColorOverride
         )
         val vis = if (tintColor == Color.TRANSPARENT) View.GONE else View.VISIBLE
         val it = eyeCareOverlays.iterator()
@@ -4353,6 +4529,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val dialogView = LayoutInflater.from(sheetCtx).inflate(R.layout.dialog_settings, null)
 
         val layoutSettingsRoot = dialogView.findViewById<LinearLayout>(R.id.layoutSettingsRoot)
+        val layoutConsoleTopbar = dialogView.findViewById<LinearLayout>(R.id.layoutConsoleTopbar)
         val scrollSettingsBody = dialogView.findViewById<ScrollView>(R.id.scrollSettingsBody)
         val tvConsoleTitle = dialogView.findViewById<TextView>(R.id.tvConsoleTitle)
         val tvConsoleVerBadge = dialogView.findViewById<TextView>(R.id.tvConsoleVerBadge)
@@ -4375,6 +4552,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val containerConsoleSections = dialogView.findViewById<LinearLayout>(R.id.containerConsoleSections)
         val layoutBookmarksSection = dialogView.findViewById<LinearLayout>(R.id.layoutBookmarksSection)
         val containerBookmarkPills = dialogView.findViewById<LinearLayout>(R.id.containerBookmarkPills)
+        val scrollBookmarkPills = dialogView.findViewById<View>(R.id.scrollBookmarkPills)
+        val layoutSiteUrlBar = dialogView.findViewById<LinearLayout>(R.id.layoutSiteUrlBar)
         val tvCurrentSiteUrl = dialogView.findViewById<TextView>(R.id.tvCurrentSiteUrl)
         val btnOpenAccountManager = dialogView.findViewById<TextView>(R.id.btnOpenAccountManager)
 
@@ -4424,16 +4603,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val ivEyeCare = dialogView.findViewById<ImageView>(R.id.ivEyeCare)
         val tvEyeCareTitle = dialogView.findViewById<TextView>(R.id.tvEyeCareTitle)
         val tvEyeCareSubtitle = dialogView.findViewById<TextView>(R.id.tvEyeCareSubtitle)
+        val btnEyeCareAdjust = dialogView.findViewById<TextView>(R.id.btnEyeCareAdjust)
         val dotEyeCare = dialogView.findViewById<View>(R.id.dotEyeCare)
         val tvEyeCareStatus = dialogView.findViewById<TextView>(R.id.tvEyeCareStatus)
-        val layoutEyeCareControls = dialogView.findViewById<LinearLayout>(R.id.layoutEyeCareControls)
-        val chipEyeToneAmber = dialogView.findViewById<TextView>(R.id.chipEyeToneAmber)
-        val chipEyeTonePaper = dialogView.findViewById<TextView>(R.id.chipEyeTonePaper)
-        val chipEyeToneSage = dialogView.findViewById<TextView>(R.id.chipEyeToneSage)
-        val chipEyeToneNight = dialogView.findViewById<TextView>(R.id.chipEyeToneNight)
-        val tvEyeCareSliderLabel = dialogView.findViewById<TextView>(R.id.tvEyeCareSliderLabel)
-        val seekEyeCareIntensity = dialogView.findViewById<SeekBar>(R.id.seekEyeCareIntensity)
-        val tvEyeCarePercent = dialogView.findViewById<TextView>(R.id.tvEyeCarePercent)
 
         val cardPipKeepAlive = dialogView.findViewById<LinearLayout>(R.id.cardPipKeepAlive)
         val ivPipKeepAlive = dialogView.findViewById<ImageView>(R.id.ivPipKeepAlive)
@@ -4495,7 +4667,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
 
         val tvConsoleFooterHint = dialogView.findViewById<TextView>(R.id.tvConsoleFooterHint)
         val divEasterEgg = dialogView.findViewById<View>(R.id.divEasterEgg)
-        val sectionEasterEgg = dialogView.findViewById<View>(R.id.sectionEasterEgg)
+        val sectionEasterEgg = dialogView.findViewById<LinearLayout>(R.id.sectionEasterEgg)
+        val scrollEasterEgg = dialogView.findViewById<ViewGroup>(R.id.scrollEasterEgg)
         val tvConsoleEasterEgg = dialogView.findViewById<TextView>(R.id.tvConsoleEasterEgg)
 
         // 1. 统一着色、外观边框、背景肌理与字体气质
@@ -4581,12 +4754,93 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         }
         tvConsoleFooterHint.setTextColor(palette.textSecondary)
         divEasterEgg.setBackgroundColor(palette.divider)
-        var currentEasterEggIdx = fixedEasterEggIndex ?: ConsoleEasterEggs.pickRandomIndex()
-        tvConsoleEasterEgg.text = ConsoleEasterEggs.getPattern(currentEasterEggIdx)
-        tvConsoleEasterEgg.setTextColor(palette.textSecondary)
+        val easterCfg = palette.easterConfig ?: ConsoleEasterConfig.defaults()
+        val easterItems = easterCfg.items?.takeIf { it.isNotEmpty() } ?: ConsoleEasterEggs.patterns
+        var currentEasterEggIdx = when {
+            fixedEasterEggIndex != null -> fixedEasterEggIndex.coerceIn(0, easterItems.lastIndex)
+            easterCfg.mode == "fixed" -> easterCfg.fixedIndex.coerceIn(0, easterItems.lastIndex)
+            easterCfg.mode == "sequence" -> {
+                val prevSeq = prefs.getInt(KEY_EASTER_SEQ_INDEX, 0)
+                val nextSeq = if (advanceRotation && easterCfg.rotateOnOpen) {
+                    (prevSeq + 1) % easterItems.size
+                } else {
+                    prevSeq % easterItems.size
+                }
+                prefs.edit().putInt(KEY_EASTER_SEQ_INDEX, nextSeq).apply()
+                nextSeq
+            }
+            else -> {
+                if (easterCfg.rotateOnOpen || fixedEasterEggIndex == null) {
+                    if (easterItems.size <= 1) 0 else kotlin.random.Random.nextInt(easterItems.size)
+                } else 0
+            }
+        }
+
+        // 应用寄语布局 / 换行 / 对齐 / 字体 / 字号 / 行距 / 字距 / 透明度 / 颜色 / 内边距 / 分割线
+        divEasterEgg.visibility = if (easterCfg.showDivider) View.VISIBLE else View.GONE
+        sectionEasterEgg.setPadding(0, dp(easterCfg.paddingTopDp), 0, dp(easterCfg.paddingBottomDp))
+        val targetGravity = when (easterCfg.align) {
+            "left" -> Gravity.START
+            "right" -> Gravity.END
+            else -> Gravity.CENTER_HORIZONTAL
+        }
+        if (easterCfg.wrapText) {
+            (tvConsoleEasterEgg.parent as? ViewGroup)?.removeView(tvConsoleEasterEgg)
+            scrollEasterEgg.visibility = View.GONE
+            sectionEasterEgg.addView(
+                tvConsoleEasterEgg,
+                LinearLayout.LayoutParams(
+                    ViewGroup.LayoutParams.MATCH_PARENT,
+                    ViewGroup.LayoutParams.WRAP_CONTENT
+                )
+            )
+            tvConsoleEasterEgg.gravity = targetGravity
+            tvConsoleEasterEgg.setPadding(dp(8), dp(4), dp(8), dp(4))
+        } else {
+            (scrollEasterEgg.layoutParams as? LinearLayout.LayoutParams)?.gravity = targetGravity
+            tvConsoleEasterEgg.gravity = Gravity.START
+        }
+        tvConsoleEasterEgg.typeface = if (easterCfg.fontFamily == "follow") {
+            palette.fontFamilyTypeface()
+        } else {
+            ConsoleThemePalette.resolveTypeface(easterCfg.fontFamily, palette.customFontTypeface)
+        }
+        tvConsoleEasterEgg.setTextSize(TypedValue.COMPLEX_UNIT_SP, easterCfg.fontSizeSp.coerceIn(6f, 20f))
+        tvConsoleEasterEgg.setLineSpacing(0f, easterCfg.lineSpacing.coerceIn(0.8f, 1.8f))
+        tvConsoleEasterEgg.letterSpacing = easterCfg.letterSpacing.coerceIn(-0.05f, 0.35f)
+        tvConsoleEasterEgg.alpha = easterCfg.opacity.coerceIn(0.15f, 1.0f)
+        tvConsoleEasterEgg.setTextColor(easterCfg.color ?: palette.textSecondary)
+        tvConsoleEasterEgg.text = easterItems.getOrElse(currentEasterEggIdx) { easterItems[0] }
+
+        fun advanceEasterItem() {
+            if (easterItems.size <= 1) return
+            currentEasterEggIdx = if (easterCfg.mode == "sequence") {
+                val n = (currentEasterEggIdx + 1) % easterItems.size
+                prefs.edit().putInt(KEY_EASTER_SEQ_INDEX, n).apply()
+                n
+            } else {
+                var n = kotlin.random.Random.nextInt(easterItems.size)
+                if (n == currentEasterEggIdx) n = (n + 1 + kotlin.random.Random.nextInt(easterItems.size - 1)) % easterItems.size
+                n
+            }
+            tvConsoleEasterEgg.text = easterItems[currentEasterEggIdx]
+        }
         tvConsoleEasterEgg.setOnClickListener {
-            currentEasterEggIdx = ConsoleEasterEggs.pickRandomIndex(excludeIndex = currentEasterEggIdx)
-            tvConsoleEasterEgg.text = ConsoleEasterEggs.getPattern(currentEasterEggIdx)
+            if (easterCfg.rotateOnTap) advanceEasterItem()
+        }
+        easterRotateRunnable?.let { mainHandler.removeCallbacks(it) }
+        easterRotateRunnable = null
+        if (easterCfg.enabled && easterCfg.rotateIntervalSec >= 3 && easterItems.size > 1) {
+            val intervalMs = easterCfg.rotateIntervalSec * 1000L
+            val r = object : Runnable {
+                override fun run() {
+                    if (settingsDialog?.isShowing != true || isFinishing || isDestroyed) return
+                    advanceEasterItem()
+                    mainHandler.postDelayed(this, intervalMs)
+                }
+            }
+            easterRotateRunnable = r
+            mainHandler.postDelayed(r, intervalMs)
         }
         tvCurrentSiteUrl.setTextColor(palette.textSecondary)
         btnOpenAccountManager.setTextColor(palette.accent)
@@ -4731,15 +4985,78 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 tvConsoleFooterHint.visibility = if (show) View.VISIBLE else View.GONE
             }
             cfg.hiddenSections?.let { hidden ->
+                if ("topbar" in hidden) layoutConsoleTopbar.visibility = View.GONE
+                if ("header_badge" in hidden) tvConsoleVerBadge.visibility = View.GONE
+                if ("header_gauge" in hidden) viewConsoleGauge.visibility = View.GONE
+                if ("header_refresh" in hidden) btnConsoleRefresh.visibility = View.GONE
+                if ("header_theme" in hidden) btnToggleTheme.visibility = View.GONE
+                if ("header_close" in hidden) btnConsoleClose.visibility = View.GONE
+
+                if ("bookmarks" in hidden) layoutBookmarksSection.visibility = View.GONE
+                if ("bookmark_pills" in hidden) scrollBookmarkPills.visibility = View.GONE
+                if ("site_url" in hidden) tvCurrentSiteUrl.visibility = View.GONE
+                if ("account_btn" in hidden) btnOpenAccountManager.visibility = View.GONE
+                if ("site_url" in hidden && "account_btn" in hidden) layoutSiteUrlBar.visibility = View.GONE
+
+                if ("tile_screen" in hidden) tileKeepScreenOn.visibility = View.GONE
+                if ("tile_bg" in hidden) tileKeepBgAlive.visibility = View.GONE
+                if ("tile_notify" in hidden) tileBgReplyNotify.visibility = View.GONE
+                if ("tile_back" in hidden) tileBackInPageNav.visibility = View.GONE
+                val topEmpty = "tile_screen" in hidden && "tile_bg" in hidden
+                val botEmpty = "tile_notify" in hidden && "tile_back" in hidden
+                if (topEmpty) {
+                    rowTilesTop.visibility = View.GONE
+                    (rowTilesBottom.layoutParams as? LinearLayout.LayoutParams)?.topMargin = 0
+                }
+                if (botEmpty) rowTilesBottom.visibility = View.GONE
+                if ("tiles" in hidden || (topEmpty && botEmpty)) sectionTilesGrid.visibility = View.GONE
+
                 if ("perf" in hidden) cardPerformanceMode.visibility = View.GONE
                 if ("power" in hidden) cardPowerSaverMode.visibility = View.GONE
                 if ("eye" in hidden) cardEyeCareMode.visibility = View.GONE
+                if ("eye_adjust" in hidden) btnEyeCareAdjust.visibility = View.GONE
                 if ("pip" in hidden) cardPipKeepAlive.visibility = View.GONE
+
+                val rowEntries = listOf(
+                    "row_notify" to rowNotifySettings,
+                    "row_display" to rowDisplaySettings,
+                    "row_trigger" to rowTriggerSettings,
+                    "row_appearance" to rowConsoleAppearance,
+                    "row_mode_fx" to rowModeFxToggle,
+                    "row_reduce_motion" to rowReduceMotionToggle,
+                    "row_update" to rowUpdateSettings
+                )
+                val rowDivs = listOf(divRow1, divRow2, divRow3, divRow4, divRow5, divRow6)
+                var visibleRowCount = 0
+                rowEntries.forEach { (key, view) ->
+                    if (key in hidden) {
+                        view.visibility = View.GONE
+                    } else {
+                        visibleRowCount++
+                    }
+                }
+                if ("rows" in hidden || visibleRowCount == 0) {
+                    cardConsoleRows.visibility = View.GONE
+                } else {
+                    val divAllowed = (cfg.showDividers ?: true) && ((cfg.dividerThicknessPx ?: 1) > 0)
+                    var seenVisible = false
+                    rowEntries.forEachIndexed { idx, (_, view) ->
+                        val isVis = view.visibility == View.VISIBLE
+                        if (idx > 0) {
+                            val d = rowDivs[idx - 1]
+                            d.visibility = if (divAllowed && isVis && seenVisible) View.VISIBLE else View.GONE
+                        }
+                        if (isVis) seenVisible = true
+                    }
+                }
+
                 if ("footer" in hidden) tvConsoleFooterHint.visibility = View.GONE
                 if ("easter" in hidden) {
-                    divEasterEgg.visibility = View.GONE
                     sectionEasterEgg.visibility = View.GONE
                 }
+            }
+            if (!easterCfg.enabled) {
+                sectionEasterEgg.visibility = View.GONE
             }
             cfg.order?.let { orderList ->
                 val sectionMap = mapOf(
@@ -4766,7 +5083,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     sectionMap[key]?.let { if (it !in orderedViews) orderedViews.add(it) }
                 }
                 if (tvConsoleFooterHint !in orderedViews) orderedViews.add(tvConsoleFooterHint)
-                if (divEasterEgg !in orderedViews) orderedViews.add(divEasterEgg)
                 if (sectionEasterEgg !in orderedViews) orderedViews.add(sectionEasterEgg)
 
                 containerConsoleSections.removeAllViews()
@@ -4774,6 +5090,19 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                     containerConsoleSections.addView(v)
                 }
             }
+        }
+        // 若外观配置未通过 order 指定位置，则按 easterCfg.position 摆放寄语（top / above_rows / bottom）
+        if (palette.layoutConfig?.order == null && easterCfg.position != "bottom") {
+            containerConsoleSections.removeView(sectionEasterEgg)
+            val targetIdx = when (easterCfg.position) {
+                "top" -> (containerConsoleSections.indexOfChild(layoutFirstLaunchBox) + 1).coerceAtLeast(0)
+                "above_rows" -> containerConsoleSections.indexOfChild(cardConsoleRows).coerceAtLeast(0)
+                else -> containerConsoleSections.childCount
+            }
+            containerConsoleSections.addView(sectionEasterEgg, targetIdx.coerceIn(0, containerConsoleSections.childCount))
+        }
+        if (!easterCfg.enabled) {
+            sectionEasterEgg.visibility = View.GONE
         }
         applyConsoleTypography(layoutSettingsRoot, palette, R.id.tvConsoleEasterEgg, R.id.tvCurrentSiteUrl)
 
@@ -4920,10 +5249,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             val currentUrl = prefs.getString(KEY_SERVER_URL, null)?.trim().orEmpty()
             val showFirstBox = isFirstLaunch && bookmarks.isEmpty() && currentUrl.isEmpty()
 
+            val hiddenSet = palette.layoutConfig?.hiddenSections ?: emptySet()
             layoutFirstLaunchBox.visibility = if (showFirstBox) View.VISIBLE else View.GONE
-            layoutBookmarksSection.visibility = if (showFirstBox) View.GONE else View.VISIBLE
-            btnConsoleRefresh.visibility = if (showFirstBox) View.GONE else View.VISIBLE
-            btnConsoleClose.visibility = if (isFirstLaunch && bookmarks.isEmpty() && currentUrl.isEmpty()) View.GONE else View.VISIBLE
+            layoutBookmarksSection.visibility = if (showFirstBox || "bookmarks" in hiddenSet) View.GONE else View.VISIBLE
+            btnConsoleRefresh.visibility = if (showFirstBox || "header_refresh" in hiddenSet) View.GONE else View.VISIBLE
+            btnConsoleClose.visibility = if ((isFirstLaunch && bookmarks.isEmpty() && currentUrl.isEmpty()) || "header_close" in hiddenSet) View.GONE else View.VISIBLE
 
             if (!showFirstBox) {
                 renderBookmarkPills(bookmarks, activeBookmark)
@@ -5012,7 +5342,11 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             // 控制台顶层外框与常驻氛围特效随模式及外观 JSON 自定义特效联动
             viewConsoleAmbientFx.setTopRadiusPx(dpF(20))
             viewConsoleAmbientFx.setSpec(activeSpec, palette.isDark, isStaticOnly = isReduceMotionCached)
-            viewConsoleGauge.setSpec(activeSpec, palette.isDark, isStaticOnly = isReduceMotionCached)
+            viewConsoleGauge.setSpec(
+                if ("header_gauge" in hiddenSet) null else activeSpec,
+                palette.isDark,
+                isStaticOnly = isReduceMotionCached
+            )
             activeConsoleAmbientFx = viewConsoleAmbientFx
             activeConsoleGauge = viewConsoleGauge
 
@@ -5077,10 +5411,17 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
             tvPowerSaverStatus.setTextColor(if (powerOn) ecoAccentColor else palette.textSecondary)
 
-            // 护眼模式卡片 + 展开的色调胶囊与强度滑块
+            // 护眼模式卡片（无内联展开，点击开关不跳动窗口高度；点「调节」弹无遮罩调色面板）
             val eyeOn = isEyeCareEnabledCached
             val eyeTone = eyeCareToneCached
             val eyePct = eyeCareIntensityCached
+            val eyeCfg = palette.eyeCareConfig ?: ConsoleEyeCareConfig.defaults()
+            val curToneSpec = eyeCfg.specForTone(eyeTone)
+            val eyeSwatchColor = if (eyeTone == ModeFxConstants.EYE_TONE_CUSTOM && eyeCareCustomColorOverride != null) {
+                eyeCareCustomColorOverride!!
+            } else {
+                curToneSpec.color
+            }
             cardEyeCareMode.background = palette.roundedCard(
                 fillColor = if (eyeOn) palette.surfaceTileActive else palette.surfaceTile,
                 strokeColor = if (eyeOn) palette.borderActive else palette.borderSubtle,
@@ -5088,49 +5429,28 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 radiusPx = dpF(14),
                 density = density
             )
-            val eyeIconColor = if (eyeOn) {
-                when (eyeTone) {
-                    ModeFxConstants.EYE_TONE_SAGE -> ModeFxConstants.GREEN_MAIN
-                    ModeFxConstants.EYE_TONE_NIGHT -> Color.argb(255, 217, 138, 66)
-                    else -> Color.argb(255, 232, 169, 64)
-                }
-            } else palette.textSecondary
-            ivEyeCare.setColorFilter(eyeIconColor)
+            val eyeAccentVisual = if (eyeOn) eyeSwatchColor else palette.textSecondary
+            ivEyeCare.setColorFilter(eyeAccentVisual)
             tvEyeCareTitle.setTextColor(palette.textPrimary)
             tvEyeCareSubtitle.text = if (eyeOn) {
-                "${ModeFxConstants.toneLabel(eyeTone)} · ${eyePct}%"
+                "${curToneSpec.label} · ${eyePct}%"
+            } else if ("eye_adjust" in hiddenSet) {
+                "柔和滤镜 · 长按可调色温强度"
             } else {
-                "柔和滤镜 · 色调与强度可调"
+                "柔和滤镜 · 点右侧「调节」改色温强度"
             }
             tvEyeCareSubtitle.setTextColor(palette.textSecondary)
-            dotEyeCare.background = palette.indicatorDot(if (eyeOn) eyeIconColor else palette.statusOff)
+            btnEyeCareAdjust.background = palette.pillCard(
+                fillColor = palette.surfacePill,
+                strokeColor = palette.borderSubtle,
+                strokePx = pillStrokePx,
+                radiusPx = dpF(10),
+                density = density
+            )
+            btnEyeCareAdjust.setTextColor(if (eyeOn) palette.accent else palette.textSecondary)
+            dotEyeCare.background = palette.indicatorDot(if (eyeOn) eyeSwatchColor else palette.statusOff)
             tvEyeCareStatus.text = if (eyeOn) "已开启" else "已关闭"
             tvEyeCareStatus.setTextColor(if (eyeOn) palette.accent else palette.textSecondary)
-            layoutEyeCareControls.visibility = if (eyeOn) View.VISIBLE else View.GONE
-            tvEyeCareSliderLabel.setTextColor(palette.textSecondary)
-            tvEyeCarePercent.text = "${eyePct}%"
-            tvEyeCarePercent.setTextColor(palette.textPrimary)
-            if (seekEyeCareIntensity.progress != eyePct) {
-                seekEyeCareIntensity.progress = eyePct
-            }
-            val eyeChipPairs = listOf(
-                ModeFxConstants.EYE_TONE_AMBER to chipEyeToneAmber,
-                ModeFxConstants.EYE_TONE_PAPER to chipEyeTonePaper,
-                ModeFxConstants.EYE_TONE_SAGE to chipEyeToneSage,
-                ModeFxConstants.EYE_TONE_NIGHT to chipEyeToneNight
-            )
-            for ((toneId, chip) in eyeChipPairs) {
-                val selected = toneId == eyeTone
-                chip.background = palette.pillCard(
-                    fillColor = if (selected) palette.surfacePillActive else palette.surfacePill,
-                    strokeColor = if (selected) palette.borderActive else palette.borderSubtle,
-                    strokePx = pillStrokePx,
-                    radiusPx = dpF(10),
-                    density = density
-                )
-                chip.setTextColor(if (selected) palette.accent else palette.textSecondary)
-                chip.setTypeface(chip.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
-            }
 
             val pipSupported = canUsePip()
             val pipOn = pipSupported && isPipKeepAliveEnabledCached
@@ -5338,39 +5658,16 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             prefs.edit().putBoolean(KEY_EYE_CARE_ENABLED, next).apply()
             updateAllEyeCareOverlays()
             renderConsoleUiState()
-            ViewCompat.requestApplyInsets(dialogView)
             val msgRes = if (next) R.string.eye_care_enabled else R.string.eye_care_disabled
             Toast.makeText(this, getString(msgRes), Toast.LENGTH_SHORT).show()
         }
-        listOf(
-            ModeFxConstants.EYE_TONE_AMBER to chipEyeToneAmber,
-            ModeFxConstants.EYE_TONE_PAPER to chipEyeTonePaper,
-            ModeFxConstants.EYE_TONE_SAGE to chipEyeToneSage,
-            ModeFxConstants.EYE_TONE_NIGHT to chipEyeToneNight
-        ).forEach { (toneId, chip) ->
-            chip.setOnClickListener {
-                if (eyeCareToneCached != toneId) {
-                    eyeCareToneCached = toneId
-                    prefs.edit().putInt(KEY_EYE_CARE_TONE, toneId).apply()
-                    updateAllEyeCareOverlays()
-                    renderConsoleUiState()
-                }
-            }
+        btnEyeCareAdjust.setOnClickListener {
+            showEyeCareAdjustDialog { renderConsoleUiState() }
         }
-        seekEyeCareIntensity.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
-            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
-                if (!fromUser) return
-                val pct = progress.coerceIn(0, 100)
-                eyeCareIntensityCached = pct
-                tvEyeCarePercent.text = "${pct}%"
-                tvEyeCareSubtitle.text = "${ModeFxConstants.toneLabel(eyeCareToneCached)} · ${pct}%"
-                updateAllEyeCareOverlays()
-            }
-            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
-            override fun onStopTrackingTouch(seekBar: SeekBar?) {
-                prefs.edit().putInt(KEY_EYE_CARE_INTENSITY, eyeCareIntensityCached).apply()
-            }
-        })
+        layoutEyeCareHeader.setOnLongClickListener {
+            showEyeCareAdjustDialog { renderConsoleUiState() }
+            true
+        }
 
         cardPipKeepAlive.setOnClickListener {
             if (!canUsePip()) {
@@ -5434,10 +5731,25 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             )
         }
 
+        // 安全逃生门：即便极简外观隐藏了「外观风格」行，长按标题仍可打开切换外观
+        tvConsoleTitle.setOnLongClickListener {
+            showAppearancePickerDialog(
+                onSelectSlot = { slot ->
+                    ConsoleThemeStore.setActiveSlot(prefs, slot.id)
+                    applyPresetStatesIfConfigured(ConsoleThemeStore.buildPaletteForSlot(this, slot, isEffectiveDarkMode()))
+                    Toast.makeText(this, slot.name, Toast.LENGTH_SHORT).show()
+                    rebuildSettingsSheet()
+                },
+                onNeedRebuild = { rebuildSettingsSheet() }
+            )
+            true
+        }
+
         rowConsoleAppearance.setOnClickListener {
             showAppearancePickerDialog(
                 onSelectSlot = { slot ->
                     ConsoleThemeStore.setActiveSlot(prefs, slot.id)
+                    applyPresetStatesIfConfigured(ConsoleThemeStore.buildPaletteForSlot(this, slot, isEffectiveDarkMode()))
                     Toast.makeText(this, slot.name, Toast.LENGTH_SHORT).show()
                     rebuildSettingsSheet()
                 },
@@ -5609,6 +5921,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             keyEvent?.let { handleVolumeComboKeyEvent(it) } ?: false
         }
         createdDialog.setOnDismissListener {
+            easterRotateRunnable?.let { mainHandler.removeCallbacks(it) }
+            easterRotateRunnable = null
             viewConsoleAmbientFx.stop()
             viewConsoleGauge.stop()
             if (activeConsoleAmbientFx === viewConsoleAmbientFx) activeConsoleAmbientFx = null
@@ -5828,6 +6142,203 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .setPositiveButton("完成", null)
             .create()
         dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
+    private fun showEyeCareAdjustDialog(onChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        val palette = getCurrentConsolePalette()
+        val eyeCfg = palette.eyeCareConfig ?: ConsoleEyeCareConfig.defaults()
+        val themedCtx = getThemedDialogContext()
+        val density = resources.displayMetrics.density
+
+        val root = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(20), dp(14), dp(20), dp(10))
+        }
+
+        val switchOn = SwitchCompat(themedCtx).apply {
+            text = "开启护眼滤镜"
+            isChecked = isEyeCareEnabledCached
+            textSize = 14f
+        }
+        root.addView(switchOn)
+
+        val chipRow = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, dp(12), 0, dp(6))
+        }
+        val customRow = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(6), 0, dp(6))
+            visibility = if (eyeCareToneCached == ModeFxConstants.EYE_TONE_CUSTOM) View.VISIBLE else View.GONE
+        }
+        val curCustomCol = eyeCareCustomColorOverride ?: eyeCfg.custom.color
+        val etCustomHex = EditText(themedCtx).apply {
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+            hint = "#F5D9AE"
+            setText(ConsoleThemePalette.formatHexColor(curCustomCol))
+            isSingleLine = true
+            textSize = 13f
+        }
+        val btnApplyHex = Button(themedCtx).apply {
+            text = "应用"
+            textSize = 12f
+        }
+        customRow.addView(TextView(themedCtx).apply {
+            text = "自定义色："
+            textSize = 12.5f
+        })
+        customRow.addView(etCustomHex)
+        customRow.addView(btnApplyHex)
+
+        val toneIds = listOf(
+            ModeFxConstants.EYE_TONE_AMBER,
+            ModeFxConstants.EYE_TONE_PAPER,
+            ModeFxConstants.EYE_TONE_SAGE,
+            ModeFxConstants.EYE_TONE_NIGHT,
+            ModeFxConstants.EYE_TONE_CUSTOM
+        )
+        val chips = mutableListOf<TextView>()
+        fun refreshChipStyles() {
+            toneIds.forEachIndexed { idx, tid ->
+                val chip = chips[idx]
+                val spec = eyeCfg.specForTone(tid)
+                val selected = tid == eyeCareToneCached
+                val swatch = if (tid == ModeFxConstants.EYE_TONE_CUSTOM && eyeCareCustomColorOverride != null) {
+                    eyeCareCustomColorOverride!!
+                } else spec.color
+                chip.background = GradientDrawable().apply {
+                    cornerRadius = dpF(10)
+                    setColor(if (selected) ModeFxConstants.withAlphaInt(swatch, 110) else palette.surfacePill)
+                    setStroke(dp(1).coerceAtLeast(2), if (selected) swatch else palette.borderSubtle)
+                }
+                chip.setTextColor(if (selected) palette.textPrimary else palette.textSecondary)
+                chip.setTypeface(chip.typeface, if (selected) Typeface.BOLD else Typeface.NORMAL)
+            }
+            customRow.visibility = if (eyeCareToneCached == ModeFxConstants.EYE_TONE_CUSTOM) View.VISIBLE else View.GONE
+        }
+
+        toneIds.forEachIndexed { idx, tid ->
+            val spec = eyeCfg.specForTone(tid)
+            val chip = TextView(themedCtx).apply {
+                text = spec.label
+                gravity = Gravity.CENTER
+                textSize = 11.5f
+                maxLines = 1
+                isClickable = true
+                isFocusable = true
+                layoutParams = LinearLayout.LayoutParams(0, dp(32), 1f).apply {
+                    if (idx < toneIds.lastIndex) marginEnd = dp(5)
+                }
+                setOnClickListener {
+                    eyeCareToneCached = tid
+                    prefs.edit().putInt(KEY_EYE_CARE_TONE, tid).apply()
+                    if (!isEyeCareEnabledCached) {
+                        isEyeCareEnabledCached = true
+                        switchOn.isChecked = true
+                        prefs.edit().putBoolean(KEY_EYE_CARE_ENABLED, true).apply()
+                    }
+                    refreshChipStyles()
+                    updateAllEyeCareOverlays()
+                    onChanged()
+                }
+            }
+            chips.add(chip)
+            chipRow.addView(chip)
+        }
+        root.addView(chipRow)
+        root.addView(customRow)
+
+        val seekRow = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(0, dp(8), 0, dp(4))
+        }
+        val tvPct = TextView(themedCtx).apply {
+            text = "${eyeCareIntensityCached}%"
+            textSize = 12f
+            typeface = Typeface.MONOSPACE
+            gravity = Gravity.END
+            layoutParams = LinearLayout.LayoutParams(dp(42), ViewGroup.LayoutParams.WRAP_CONTENT)
+        }
+        val seekBar = SeekBar(themedCtx).apply {
+            max = 100
+            progress = eyeCareIntensityCached
+            layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+        }
+        seekRow.addView(TextView(themedCtx).apply { text = "强度"; textSize = 12.5f })
+        seekRow.addView(seekBar)
+        seekRow.addView(tvPct)
+        root.addView(seekRow)
+
+        val tipText = TextView(themedCtx).apply {
+            text = "提示：本面板无遮罩变暗，拖动时显示即为真实滤镜色。"
+            textSize = 11f
+            setTextColor(palette.textSecondary)
+            setPadding(0, dp(6), 0, 0)
+        }
+        root.addView(tipText)
+
+        switchOn.setOnCheckedChangeListener { _, checked ->
+            isEyeCareEnabledCached = checked
+            prefs.edit().putBoolean(KEY_EYE_CARE_ENABLED, checked).apply()
+            updateAllEyeCareOverlays()
+            onChanged()
+        }
+        btnApplyHex.setOnClickListener {
+            val parsed = ConsoleThemePalette.parseHexColor(etCustomHex.text?.toString())
+            if (parsed == null) {
+                Toast.makeText(this, "请输入合法色值（如 #F5D9AE）", Toast.LENGTH_SHORT).show()
+                return@setOnClickListener
+            }
+            eyeCareCustomColorOverride = parsed
+            eyeCareToneCached = ModeFxConstants.EYE_TONE_CUSTOM
+            prefs.edit()
+                .putInt(KEY_EYE_CARE_CUSTOM_COLOR, parsed)
+                .putInt(KEY_EYE_CARE_TONE, ModeFxConstants.EYE_TONE_CUSTOM)
+                .apply()
+            if (!isEyeCareEnabledCached) {
+                isEyeCareEnabledCached = true
+                switchOn.isChecked = true
+                prefs.edit().putBoolean(KEY_EYE_CARE_ENABLED, true).apply()
+            }
+            refreshChipStyles()
+            updateAllEyeCareOverlays()
+            onChanged()
+        }
+        seekBar.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(sb: SeekBar?, progress: Int, fromUser: Boolean) {
+                if (!fromUser) return
+                val pct = progress.coerceIn(0, 100)
+                eyeCareIntensityCached = pct
+                tvPct.text = "${pct}%"
+                updateAllEyeCareOverlays()
+                onChanged()
+            }
+            override fun onStartTrackingTouch(sb: SeekBar?) {}
+            override fun onStopTrackingTouch(sb: SeekBar?) {
+                prefs.edit().putInt(KEY_EYE_CARE_INTENSITY, eyeCareIntensityCached).apply()
+            }
+        })
+        refreshChipStyles()
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("护眼滤镜调节")
+            .setView(root)
+            .setPositiveButton("完成", null)
+            .create()
+        dlg.setOnShowListener {
+            // 取消弹窗暗背景遮罩，方便实时看清真实护眼色温
+            dlg.window?.setDimAmount(0f)
+            styleDialogButtonsToPreventMisalignment(dlg)
+        }
         dlg.setOnDismissListener {
             if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
         }
@@ -6480,9 +6991,9 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 @Suppress("DEPRECATION")
                 packageManager.getPackageInfo(packageName, 0)
             }
-            info.versionName?.trim()?.ifEmpty { "1.5.4" } ?: "1.5.4"
+            info.versionName?.trim()?.ifEmpty { "1.6.0" } ?: "1.6.0"
         } catch (_: Exception) {
-            "1.5.4"
+            "1.6.0"
         }
     }
 
@@ -7813,12 +8324,22 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             }
         }
         btnRow.addView(
-            makeActionRow("颜色自定义") {
+            makeActionRow("字体") {
+                pickerDialog?.dismiss()
+                showFontSettingsDialog(onChanged = onNeedRebuild)
+            }.apply {
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.78f).apply {
+                    marginEnd = dp(6)
+                }
+            }
+        )
+        btnRow.addView(
+            makeActionRow("颜色") {
                 pickerDialog?.dismiss()
                 showCustomColorsDialog(onChanged = onNeedRebuild)
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f).apply {
-                    marginEnd = dp(8)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 0.78f).apply {
+                    marginEnd = dp(6)
                 }
             }
         )
@@ -7827,7 +8348,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 pickerDialog?.dismiss()
                 launchImportPicker(replaceSlotId = null)
             }.apply {
-                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1.0f)
             }
         )
         rootContainer.addView(btnRow)
@@ -7849,6 +8370,170 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
             .setNegativeButton("关闭", null)
             .create()
         pickerDialog = dlg
+        dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
+        dlg.setOnDismissListener {
+            if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
+        }
+        activeSubConsoleDialog = dlg
+        dlg.show()
+    }
+
+    private fun showFontSettingsDialog(onChanged: () -> Unit) {
+        if (isFinishing || isDestroyed) return
+        activeSubConsoleDialog?.dismiss()
+        val themedCtx = getThemedDialogContext()
+        val palette = getCurrentConsolePalette()
+        val density = resources.displayMetrics.density
+        val userFontFile = ConsoleThemePalette.userFontFile(this)
+        val hasUserFont = userFontFile.exists() && userFontFile.length() >= 1024L
+        val userFontName = prefs.getString(KEY_USER_FONT_NAME, "已导入字体").orEmpty()
+        var selectedStyle = prefs.getString(KEY_USER_FONT_STYLE, "").orEmpty()
+
+        val root = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(18), dp(12), dp(18), dp(6))
+        }
+        val tvCur = TextView(themedCtx).apply {
+            text = if (hasUserFont) "当前已导入本地字体：$userFontName" else "提示：内置预设免导入即切换；也可导入任意可爱/手写 .ttf / .otf 字体文件（上限 16MB）。"
+            textSize = 11.5f
+            setTextColor(palette.textSecondary)
+            setPadding(0, 0, 0, dp(8))
+        }
+        root.addView(tvCur)
+
+        val btnImportRow = LinearLayout(themedCtx).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                bottomMargin = dp(8)
+            }
+        }
+        var fontDlg: AlertDialog? = null
+        fun makeFontBtn(label: String, weight: Float, endGap: Int = 0, onClick: () -> Unit): TextView {
+            return TextView(themedCtx).apply {
+                text = label
+                textSize = 12.5f
+                gravity = Gravity.CENTER
+                isClickable = true
+                isFocusable = true
+                setPadding(dp(8), dp(8), dp(8), dp(8))
+                setTextColor(palette.textPrimary)
+                background = palette.pillCard(palette.surfaceTile, palette.borderSubtle, dp(1), dpF(10), density)
+                layoutParams = LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, weight).apply {
+                    if (endGap > 0) marginEnd = dp(endGap)
+                }
+                setOnClickListener { onClick() }
+            }
+        }
+        btnImportRow.addView(makeFontBtn("导入 .ttf/.otf", 1.2f, if (hasUserFont) 8 else 0) {
+            try {
+                pendingThemeRebuildCallback = onChanged
+                fontDlg?.dismiss()
+                val intent = Intent(Intent.ACTION_OPEN_DOCUMENT).apply {
+                    addCategory(Intent.CATEGORY_OPENABLE)
+                    type = "*/*"
+                    putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("font/ttf", "font/otf", "application/x-font-ttf", "application/x-font-opentype", "application/octet-stream"))
+                }
+                suppressNextAutoPipBriefly()
+                userFontImportLauncher.launch(intent)
+            } catch (_: Exception) {
+                pendingThemeRebuildCallback = null
+                Toast.makeText(this, "无法打开文件选择器", Toast.LENGTH_SHORT).show()
+            }
+        })
+        if (hasUserFont) {
+            btnImportRow.addView(makeFontBtn("清除本地字体", 0.9f) {
+                userFontFile.delete()
+                ConsoleThemePalette.clearUserFontCache()
+                val ed = prefs.edit().remove(KEY_USER_FONT_NAME)
+                if (prefs.getString(KEY_USER_FONT_STYLE, "") == "custom") ed.remove(KEY_USER_FONT_STYLE)
+                ed.apply()
+                fontDlg?.dismiss()
+                Toast.makeText(this, "已清除本地字体", Toast.LENGTH_SHORT).show()
+                onChanged()
+            })
+        }
+        root.addView(btnImportRow)
+
+        val swGlobal = SwitchCompat(themedCtx).apply {
+            text = "覆盖所有外观预设的字体"
+            isChecked = prefs.getBoolean(KEY_USER_FONT_GLOBAL, true)
+            textSize = 13f
+            setPadding(dp(2), dp(2), dp(2), dp(8))
+        }
+        root.addView(swGlobal)
+
+        val presets = mutableListOf(
+            "" to "跟随外观默认",
+            "sans" to "黑体 Sans（清晰默认）",
+            "rounded" to "圆润可爱体 Rounded",
+            "casual" to "随性手写体 Casual",
+            "cursive" to "手写花体 Cursive",
+            "serif" to "书卷宋体 Serif",
+            "kai" to "毛笔楷体 Kai",
+            "mono" to "等宽代码 / 像素 Mono",
+            "condensed" to "窄体杂志 Condensed",
+            "thin" to "纤细极简 Thin",
+            "light" to "轻盈清透 Light",
+            "medium" to "雅致中粗 Medium",
+            "black" to "粗黑海报 Black",
+            "smallcaps" to "复古铭文 SmallCaps"
+        )
+        if (hasUserFont) presets.add(1, "custom" to "本地字体：$userFontName")
+
+        val scroll = ScrollView(themedCtx).apply {
+            isVerticalScrollBarEnabled = false
+            layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, (resources.displayMetrics.heightPixels * 0.36f).toInt().coerceAtLeast(dp(180)))
+        }
+        val listWrap = LinearLayout(themedCtx).apply { orientation = LinearLayout.VERTICAL }
+        val userTf = ConsoleThemePalette.loadUserFontTypeface(this)
+        val itemViews = mutableListOf<Pair<String, TextView>>()
+        fun refreshFontItems() {
+            itemViews.forEach { (key, tv) ->
+                val sel = key == selectedStyle
+                tv.background = palette.roundedCard(
+                    fillColor = if (sel) palette.surfaceTileActive else palette.surfaceTile,
+                    strokeColor = if (sel) palette.borderActive else palette.borderSubtle,
+                    strokePx = dp(1),
+                    radiusPx = dpF(9),
+                    density = density
+                )
+                tv.setTextColor(if (sel) palette.accent else palette.textPrimary)
+            }
+        }
+        presets.forEach { (key, label) ->
+            val tv = TextView(themedCtx).apply {
+                text = "$label   Aa123"
+                textSize = 13f
+                setPadding(dp(12), dp(9), dp(12), dp(9))
+                typeface = if (key.isEmpty()) palette.fontFamilyTypeface() else ConsoleThemePalette.resolveTypeface(key, userTf)
+                layoutParams = LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT).apply {
+                    bottomMargin = dp(6)
+                }
+                setOnClickListener {
+                    selectedStyle = key
+                    refreshFontItems()
+                }
+            }
+            itemViews.add(key to tv)
+            listWrap.addView(tv)
+        }
+        refreshFontItems()
+        scroll.addView(listWrap)
+        root.addView(scroll)
+
+        val dlg = newThemedAlertDialogBuilder()
+            .setTitle("字体设置")
+            .setView(root)
+            .setPositiveButton("应用") { _, _ ->
+                prefs.edit()
+                    .putString(KEY_USER_FONT_STYLE, selectedStyle)
+                    .putBoolean(KEY_USER_FONT_GLOBAL, swGlobal.isChecked)
+                    .apply()
+                onChanged()
+            }
+            .setNegativeButton("取消", null)
+            .create()
+        fontDlg = dlg
         dlg.setOnShowListener { styleDialogButtonsToPreventMisalignment(dlg) }
         dlg.setOnDismissListener {
             if (activeSubConsoleDialog === dlg) activeSubConsoleDialog = null
@@ -9285,6 +9970,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         activeConsoleGauge?.stop()
         activeModeBurstView?.cancel()
         activeModeBurstView = null
+        easterRotateRunnable?.let { mainHandler.removeCallbacks(it) }
+        easterRotateRunnable = null
         resetVolumeComboState()
         unregisterBatteryReceiver()
         unregisterTimeReceiver()
@@ -9308,6 +9995,8 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         isActivityDestroying = true
         stopBgWatchdog()
         stopGearPulse()
+        easterRotateRunnable?.let { mainHandler.removeCallbacks(it) }
+        easterRotateRunnable = null
         activeConsoleAmbientFx?.stop()
         activeConsoleGauge?.stop()
         activeModeBurstView?.cancel()

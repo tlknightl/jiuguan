@@ -467,11 +467,19 @@ object ConsoleThemeStore {
         if (parsed != null) {
             pal = ConsoleThemePalette.applyColorOverrides(pal, parsed.colorsForMode(isDark))
             val resolvedBackdrop = parsed.backdropForMode(isDark)
-            if (parsed.layout != null || resolvedBackdrop != null || parsed.effects != null) {
+            if (parsed.layout != null || resolvedBackdrop != null || parsed.effects != null ||
+                parsed.eyeCare != null || parsed.easter != null
+            ) {
+                val embeddedFont = parsed.layout?.customFontBase64?.let {
+                    ConsoleThemePalette.loadFontFromBase64(context, it)
+                }
                 pal = pal.copy(
                     layoutConfig = parsed.layout,
                     backdropConfig = resolvedBackdrop,
-                    effectsConfig = parsed.effects
+                    effectsConfig = parsed.effects,
+                    eyeCareConfig = parsed.eyeCare,
+                    easterConfig = parsed.easter,
+                    customFontTypeface = embeddedFont
                 )
             }
         }

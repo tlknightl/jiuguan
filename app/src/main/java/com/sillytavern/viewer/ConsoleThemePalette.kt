@@ -1,5 +1,6 @@
 package com.sillytavern.viewer
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Canvas
@@ -20,6 +21,8 @@ import android.util.Base64
 import android.view.Gravity
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
+import java.security.MessageDigest
 import kotlin.math.PI
 import kotlin.math.sin
 
@@ -37,6 +40,22 @@ data class ConsoleBackdropConfig(
     val bgImageBase64: String? = null,
     val bgImageOpacity: Float = 0.28f,
     val bgImageScale: String = "crop"
+)
+
+data class ConsolePresetStates(
+    val applyOnSelect: Boolean = false,
+    val keepScreenOn: Boolean? = null,
+    val keepBgAlive: Boolean? = null,
+    val bgReplyNotify: Boolean? = null,
+    val backInPageNav: Boolean? = null,
+    val perfMode: Boolean? = null,
+    val powerSaver: Boolean? = null,
+    val eyeCare: Boolean? = null,
+    val eyeTone: Int? = null,
+    val eyeIntensity: Int? = null,
+    val pipKeepAlive: Boolean? = null,
+    val modeFx: Boolean? = null,
+    val reduceMotion: Boolean? = null
 )
 
 data class ConsoleLayoutConfig(
@@ -60,6 +79,9 @@ data class ConsoleLayoutConfig(
     val cardHighlightHeightDp: Int? = null,
     val dividerThicknessPx: Int? = null,
     val fontFamily: String? = null,
+    val customFontBase64: String? = null,
+    val customFontName: String? = null,
+    val presetStates: ConsolePresetStates? = null,
     val titleSizeSp: Float? = null,
     val tileTitleSizeSp: Float? = null,
     val rowTitleSizeSp: Float? = null,
@@ -185,6 +207,60 @@ data class ModeEffectSpec(
     }
 }
 
+data class EyeToneSpec(
+    val label: String,
+    val color: Int,
+    val maxAlpha: Float
+)
+
+data class ConsoleEyeCareConfig(
+    val defaultTone: Int? = null,
+    val defaultIntensity: Int? = null,
+    val amber: EyeToneSpec = EyeToneSpec("暖黄", Color.argb(255, 255, 208, 146), 0.34f),
+    val paper: EyeToneSpec = EyeToneSpec("纸感", Color.argb(255, 238, 228, 204), 0.36f),
+    val sage: EyeToneSpec = EyeToneSpec("柔绿", Color.argb(255, 198, 220, 196), 0.28f),
+    val night: EyeToneSpec = EyeToneSpec("夜柔", Color.argb(255, 132, 92, 56), 0.46f),
+    val custom: EyeToneSpec = EyeToneSpec("自定", Color.argb(255, 245, 217, 174), 0.35f)
+) {
+    fun specForTone(tone: Int): EyeToneSpec = when (tone) {
+        ModeFxConstants.EYE_TONE_PAPER -> paper
+        ModeFxConstants.EYE_TONE_SAGE -> sage
+        ModeFxConstants.EYE_TONE_NIGHT -> night
+        ModeFxConstants.EYE_TONE_CUSTOM -> custom
+        else -> amber
+    }
+
+    companion object {
+        fun defaults(): ConsoleEyeCareConfig = ConsoleEyeCareConfig()
+    }
+}
+
+data class ConsoleEasterConfig(
+    val enabled: Boolean = true,
+    val mode: String = "random", // "fixed" | "random" | "sequence"
+    val fixedIndex: Int = 0,
+    val rotateOnOpen: Boolean = true,
+    val rotateOnTap: Boolean = true,
+    val rotateIntervalSec: Int = 0, // 0 = 关闭定时轮换，3..60 秒
+    val position: String = "bottom", // "top" | "above_rows" | "bottom"
+    val align: String = "center", // "left" | "center" | "right"
+    val fontSizeSp: Float = 9.5f,
+    val lineSpacing: Float = 0.96f,
+    val letterSpacing: Float = 0f,
+    val opacity: Float = 0.82f,
+    val color: Int? = null,
+    val fontFamily: String = "mono", // "mono" | "sans" | "serif"
+    val paddingTopDp: Int = 10,
+    val paddingBottomDp: Int = 4,
+    val showDivider: Boolean = true,
+    val wrapText: Boolean = false,
+    val items: List<String>? = null
+) {
+    companion object {
+        fun defaults(): ConsoleEasterConfig = ConsoleEasterConfig()
+    }
+}
+
 data class ConsoleEffectsConfig(
     val perf: ModeEffectSpec = ModeEffectSpec.defaultPerf(),
     val eco: ModeEffectSpec = ModeEffectSpec.defaultEco()
@@ -198,7 +274,9 @@ data class ImportedConsoleTheme(
     val backdrop: ConsoleBackdropConfig?,
     val darkVariant: ImportedThemeVariant? = null,
     val lightVariant: ImportedThemeVariant? = null,
-    val effects: ConsoleEffectsConfig? = null
+    val effects: ConsoleEffectsConfig? = null,
+    val eyeCare: ConsoleEyeCareConfig? = null,
+    val easter: ConsoleEasterConfig? = null
 ) {
     fun colorsForMode(isDark: Boolean): JSONObject? {
         val variantColors = if (isDark) darkVariant?.colors else lightVariant?.colors
@@ -250,22 +328,16 @@ data class ConsoleThemePalette(
     val pixelHighlight: Int = 0,
     val layoutConfig: ConsoleLayoutConfig? = null,
     val backdropConfig: ConsoleBackdropConfig? = null,
-    val effectsConfig: ConsoleEffectsConfig? = null
+    val effectsConfig: ConsoleEffectsConfig? = null,
+    val eyeCareConfig: ConsoleEyeCareConfig? = null,
+    val easterConfig: ConsoleEasterConfig? = null,
+    val customFontTypeface: Typeface? = null
 ) {
     val isInk: Boolean get() = style == STYLE_INK
     val isPixelWinter: Boolean get() = style == STYLE_PIXEL_WINTER
 
     fun fontFamilyTypeface(): Typeface {
-        return when (layoutConfig?.fontFamily?.lowercase()) {
-            "serif" -> Typeface.SERIF
-            "mono", "monospace" -> Typeface.MONOSPACE
-            "sans", "sans_serif", "sans-serif" -> Typeface.SANS_SERIF
-            else -> when {
-                isInk -> Typeface.SERIF
-                isPixelWinter -> Typeface.MONOSPACE
-                else -> Typeface.SANS_SERIF
-            }
-        }
+        return resolveTypeface(layoutConfig?.fontFamily, customFontTypeface, isInk, isPixelWinter)
     }
 
     fun effectiveRadius(defaultRadiusPx: Float, kind: String, density: Float = 2f): Float {
@@ -1084,8 +1156,37 @@ data class ConsoleThemePalette(
                 fun optColor(k: String): Int? {
                     return if (lo.has(k) && !lo.isNull(k)) parseHexColor(lo.optString(k, "")) else null
                 }
+                val allowedFonts = setOf(
+                    "sans", "sans_serif", "sans-serif", "serif", "mono", "monospace",
+                    "rounded", "casual", "cursive", "condensed", "thin", "light",
+                    "medium", "black", "smallcaps", "kai", "custom"
+                )
                 val fontStr = lo.optString("fontFamily", "").trim().lowercase().takeIf {
-                    it in setOf("sans", "sans_serif", "sans-serif", "serif", "mono", "monospace")
+                    it in allowedFonts
+                }
+                val customFontBase64 = lo.optString("customFontBase64", "").trim().takeIf {
+                    it.isNotEmpty() && it.length <= 4 * 1024 * 1024
+                }
+                val customFontName = lo.optString("customFontName", "").trim().take(40).takeIf { it.isNotEmpty() }
+                val presetStates = lo.optJSONObject("presetStates")?.let { ps ->
+                    fun optPsBool(k: String): Boolean? = if (ps.has(k) && !ps.isNull(k)) ps.optBoolean(k) else null
+                    fun optPsInt(k: String, loV: Int, hiV: Int): Int? =
+                        if (ps.has(k) && !ps.isNull(k)) ps.optInt(k, loV).coerceIn(loV, hiV) else null
+                    ConsolePresetStates(
+                        applyOnSelect = ps.optBoolean("applyOnSelect", false),
+                        keepScreenOn = optPsBool("keepScreenOn"),
+                        keepBgAlive = optPsBool("keepBgAlive"),
+                        bgReplyNotify = optPsBool("bgReplyNotify"),
+                        backInPageNav = optPsBool("backInPageNav"),
+                        perfMode = optPsBool("perfMode"),
+                        powerSaver = optPsBool("powerSaver"),
+                        eyeCare = optPsBool("eyeCare"),
+                        eyeTone = optPsInt("eyeTone", 0, 4),
+                        eyeIntensity = optPsInt("eyeIntensity", 0, 100),
+                        pipKeepAlive = optPsBool("pipKeepAlive"),
+                        modeFx = optPsBool("modeFx"),
+                        reduceMotion = optPsBool("reduceMotion")
+                    )
                 }
                 val indStr = lo.optString("indicatorShape", "").trim().lowercase().takeIf {
                     it in setOf("circle", "square", "rounded_square", "diamond", "bar")
@@ -1099,7 +1200,15 @@ data class ConsoleThemePalette(
                     }
                     list.takeIf { it.isNotEmpty() }
                 }
-                val allowedHidden = setOf("perf", "power", "eye", "pip", "easter", "footer")
+                val allowedHidden = setOf(
+                    "topbar", "header_badge", "header_gauge", "header_refresh", "header_theme", "header_close",
+                    "bookmarks", "bookmark_pills", "site_url", "account_btn",
+                    "tiles", "tile_screen", "tile_bg", "tile_notify", "tile_back",
+                    "perf", "power", "eye", "eye_adjust", "pip",
+                    "rows", "row_notify", "row_display", "row_trigger", "row_appearance",
+                    "row_mode_fx", "row_reduce_motion", "row_update",
+                    "footer", "easter"
+                )
                 val hiddenSet = lo.optJSONArray("hiddenSections")?.let { arr ->
                     val set = mutableSetOf<String>()
                     for (i in 0 until arr.length()) {
@@ -1133,6 +1242,9 @@ data class ConsoleThemePalette(
                     cardHighlightHeightDp = optIntClamped("cardHighlightHeightDp", 0, 4),
                     dividerThicknessPx = optIntClamped("dividerThicknessPx", 0, 6),
                     fontFamily = fontStr,
+                    customFontBase64 = customFontBase64,
+                    customFontName = customFontName,
+                    presetStates = presetStates,
                     titleSizeSp = optFloat("titleSizeSp", 14f, 24f),
                     tileTitleSizeSp = optFloat("tileTitleSizeSp", 11f, 18f),
                     rowTitleSizeSp = optFloat("rowTitleSizeSp", 11f, 18f),
@@ -1300,12 +1412,86 @@ data class ConsoleThemePalette(
                 )
             }
 
+            val eyeCareConfig = root.optJSONObject("eyeCare")?.let { ec ->
+                val def = ConsoleEyeCareConfig.defaults()
+                fun parseTone(tonesObj: JSONObject?, key: String, fb: EyeToneSpec): EyeToneSpec {
+                    val tObj = tonesObj?.optJSONObject(key) ?: return fb
+                    val lbl = tObj.optString("label", fb.label).trim().take(6).ifEmpty { fb.label }
+                    val col = parseHexColor(tObj.optString("color", "")) ?: fb.color
+                    val maxA = tObj.optDouble("maxAlpha", fb.maxAlpha.toDouble()).toFloat().coerceIn(0.10f, 0.65f)
+                    return EyeToneSpec(lbl, col, maxA)
+                }
+                val tonesObj = ec.optJSONObject("tones")
+                val defTone = if (ec.has("defaultTone") && !ec.isNull("defaultTone")) {
+                    ec.optInt("defaultTone", 0).coerceIn(0, 4)
+                } else null
+                val defInt = if (ec.has("defaultIntensity") && !ec.isNull("defaultIntensity")) {
+                    ec.optInt("defaultIntensity", 32).coerceIn(0, 100)
+                } else null
+                ConsoleEyeCareConfig(
+                    defaultTone = defTone,
+                    defaultIntensity = defInt,
+                    amber = parseTone(tonesObj, "amber", def.amber),
+                    paper = parseTone(tonesObj, "paper", def.paper),
+                    sage = parseTone(tonesObj, "sage", def.sage),
+                    night = parseTone(tonesObj, "night", def.night),
+                    custom = parseTone(tonesObj, "custom", def.custom)
+                )
+            }
+
+            val easterConfig = root.optJSONObject("easter")?.let { es ->
+                val def = ConsoleEasterConfig.defaults()
+                val rawMode = es.optString("mode", def.mode).trim().lowercase()
+                val mode = if (rawMode in setOf("fixed", "random", "sequence")) rawMode else def.mode
+                val rawPos = es.optString("position", def.position).trim().lowercase()
+                val pos = if (rawPos in setOf("top", "above_rows", "bottom")) rawPos else def.position
+                val rawAlign = es.optString("align", def.align).trim().lowercase()
+                val align = if (rawAlign in setOf("left", "center", "right")) rawAlign else def.align
+                val allowedEasterFonts = setOf(
+                    "follow", "mono", "monospace", "sans", "sans_serif", "sans-serif", "serif",
+                    "rounded", "casual", "cursive", "condensed", "thin", "light",
+                    "medium", "black", "smallcaps", "kai", "custom"
+                )
+                val rawFont = es.optString("fontFamily", def.fontFamily).trim().lowercase()
+                val font = if (rawFont in allowedEasterFonts) rawFont else def.fontFamily
+                val itemsList = es.optJSONArray("items")?.let { arr ->
+                    val out = mutableListOf<String>()
+                    for (i in 0 until arr.length().coerceAtMost(24)) {
+                        val s = arr.optString(i, "")
+                        if (s.isNotBlank()) out.add(s.take(1500))
+                    }
+                    out.takeIf { it.isNotEmpty() }
+                }
+                ConsoleEasterConfig(
+                    enabled = if (es.has("enabled") && !es.isNull("enabled")) es.optBoolean("enabled", def.enabled) else def.enabled,
+                    mode = mode,
+                    fixedIndex = es.optInt("fixedIndex", def.fixedIndex).coerceIn(0, 23),
+                    rotateOnOpen = if (es.has("rotateOnOpen") && !es.isNull("rotateOnOpen")) es.optBoolean("rotateOnOpen", def.rotateOnOpen) else def.rotateOnOpen,
+                    rotateOnTap = if (es.has("rotateOnTap") && !es.isNull("rotateOnTap")) es.optBoolean("rotateOnTap", def.rotateOnTap) else def.rotateOnTap,
+                    rotateIntervalSec = es.optInt("rotateIntervalSec", def.rotateIntervalSec).let { if (it <= 0) 0 else it.coerceIn(3, 60) },
+                    position = pos,
+                    align = align,
+                    fontSizeSp = es.optDouble("fontSizeSp", def.fontSizeSp.toDouble()).toFloat().coerceIn(6f, 20f),
+                    lineSpacing = es.optDouble("lineSpacing", def.lineSpacing.toDouble()).toFloat().coerceIn(0.8f, 1.8f),
+                    letterSpacing = es.optDouble("letterSpacing", def.letterSpacing.toDouble()).toFloat().coerceIn(-0.05f, 0.35f),
+                    opacity = es.optDouble("opacity", def.opacity.toDouble()).toFloat().coerceIn(0.15f, 1.0f),
+                    color = parseHexColor(es.optString("color", "")),
+                    fontFamily = font,
+                    paddingTopDp = es.optInt("paddingTopDp", def.paddingTopDp).coerceIn(0, 36),
+                    paddingBottomDp = es.optInt("paddingBottomDp", def.paddingBottomDp).coerceIn(0, 36),
+                    showDivider = if (es.has("showDivider") && !es.isNull("showDivider")) es.optBoolean("showDivider", def.showDivider) else def.showDivider,
+                    wrapText = if (es.has("wrapText") && !es.isNull("wrapText")) es.optBoolean("wrapText", def.wrapText) else def.wrapText,
+                    items = itemsList
+                )
+            }
+
             if (colorsObj == null && layoutConfig == null && backdropConfig == null &&
-                darkVariant == null && lightVariant == null && baseStyle == null && effectsConfig == null
+                darkVariant == null && lightVariant == null && baseStyle == null &&
+                effectsConfig == null && eyeCareConfig == null && easterConfig == null
             ) {
                 return null
             }
-            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig, darkVariant, lightVariant, effectsConfig)
+            return ImportedConsoleTheme(displayName, baseStyle, colorsObj, layoutConfig, backdropConfig, darkVariant, lightVariant, effectsConfig, eyeCareConfig, easterConfig)
         }
 
         fun exportThemeToJson(palette: ConsoleThemePalette, name: String): String {
@@ -1364,6 +1550,25 @@ data class ConsoleThemePalette(
                 put("cardHighlightHeightDp", cfg?.cardHighlightHeightDp ?: if (palette.isPixelWinter) 1 else 0)
                 put("dividerThicknessPx", cfg?.dividerThicknessPx ?: 1)
                 put("fontFamily", cfg?.fontFamily ?: defaultFont)
+                cfg?.customFontBase64?.let { put("customFontBase64", it) }
+                cfg?.customFontName?.let { put("customFontName", it) }
+                cfg?.presetStates?.let { ps ->
+                    put("presetStates", JSONObject().apply {
+                        put("applyOnSelect", ps.applyOnSelect)
+                        ps.keepScreenOn?.let { put("keepScreenOn", it) }
+                        ps.keepBgAlive?.let { put("keepBgAlive", it) }
+                        ps.bgReplyNotify?.let { put("bgReplyNotify", it) }
+                        ps.backInPageNav?.let { put("backInPageNav", it) }
+                        ps.perfMode?.let { put("perfMode", it) }
+                        ps.powerSaver?.let { put("powerSaver", it) }
+                        ps.eyeCare?.let { put("eyeCare", it) }
+                        ps.eyeTone?.let { put("eyeTone", it) }
+                        ps.eyeIntensity?.let { put("eyeIntensity", it) }
+                        ps.pipKeepAlive?.let { put("pipKeepAlive", it) }
+                        ps.modeFx?.let { put("modeFx", it) }
+                        ps.reduceMotion?.let { put("reduceMotion", it) }
+                    })
+                }
                 put("titleSizeSp", (cfg?.titleSizeSp ?: 18.5f).toDouble())
                 put("tileTitleSizeSp", (cfg?.tileTitleSizeSp ?: 14f).toDouble())
                 put("rowTitleSizeSp", (cfg?.rowTitleSizeSp ?: 13.5f).toDouble())
@@ -1462,7 +1667,141 @@ data class ConsoleThemePalette(
                         put("eco", effectSpecToJson(fx.eco))
                     })
                 }
+                palette.eyeCareConfig?.let { ec ->
+                    fun toneJson(t: EyeToneSpec): JSONObject = JSONObject().apply {
+                        put("label", t.label)
+                        put("color", formatHexColor(t.color))
+                        put("maxAlpha", t.maxAlpha.toDouble())
+                    }
+                    put("eyeCare", JSONObject().apply {
+                        ec.defaultTone?.let { put("defaultTone", it) }
+                        ec.defaultIntensity?.let { put("defaultIntensity", it) }
+                        put("tones", JSONObject().apply {
+                            put("amber", toneJson(ec.amber))
+                            put("paper", toneJson(ec.paper))
+                            put("sage", toneJson(ec.sage))
+                            put("night", toneJson(ec.night))
+                            put("custom", toneJson(ec.custom))
+                        })
+                    })
+                }
+                palette.easterConfig?.let { es ->
+                    put("easter", JSONObject().apply {
+                        put("enabled", es.enabled)
+                        put("mode", es.mode)
+                        put("fixedIndex", es.fixedIndex)
+                        put("rotateOnOpen", es.rotateOnOpen)
+                        put("rotateOnTap", es.rotateOnTap)
+                        put("rotateIntervalSec", es.rotateIntervalSec)
+                        put("position", es.position)
+                        put("align", es.align)
+                        put("fontSizeSp", es.fontSizeSp.toDouble())
+                        put("lineSpacing", es.lineSpacing.toDouble())
+                        put("letterSpacing", es.letterSpacing.toDouble())
+                        put("opacity", es.opacity.toDouble())
+                        es.color?.let { put("color", formatHexColor(it)) }
+                        put("fontFamily", es.fontFamily)
+                        put("paddingTopDp", es.paddingTopDp)
+                        put("paddingBottomDp", es.paddingBottomDp)
+                        put("showDivider", es.showDivider)
+                        put("wrapText", es.wrapText)
+                        es.items?.let { put("items", JSONArray(it)) }
+                    })
+                }
             }.toString(2)
+        }
+
+        private val fontCache = HashMap<String, Typeface>()
+
+        fun resolveTypeface(
+            fontKey: String?,
+            customTypeface: Typeface? = null,
+            isInk: Boolean = false,
+            isPixelWinter: Boolean = false
+        ): Typeface {
+            return when (fontKey?.trim()?.lowercase()) {
+                "custom" -> customTypeface ?: Typeface.SANS_SERIF
+                "serif" -> Typeface.SERIF
+                "mono", "monospace" -> Typeface.MONOSPACE
+                "sans", "sans_serif", "sans-serif" -> Typeface.SANS_SERIF
+                "rounded" -> createSystemFontWithFallback("sans-serif-rounded", "miui-round", "sans-serif-light")
+                "casual" -> createSystemFontWithFallback("casual", "sans-serif-light")
+                "cursive" -> createSystemFontWithFallback("cursive", "serif")
+                "condensed" -> Typeface.create("sans-serif-condensed", Typeface.NORMAL)
+                "thin" -> Typeface.create("sans-serif-thin", Typeface.NORMAL)
+                "light" -> Typeface.create("sans-serif-light", Typeface.NORMAL)
+                "medium" -> Typeface.create("sans-serif-medium", Typeface.NORMAL)
+                "black" -> Typeface.create("sans-serif-black", Typeface.NORMAL)
+                "smallcaps" -> Typeface.create("sans-serif-smallcaps", Typeface.NORMAL)
+                "kai" -> createSystemFontWithFallback("kaiti", "stkaiti", "fzkt", "serif")
+                else -> when {
+                    isInk -> Typeface.SERIF
+                    isPixelWinter -> Typeface.MONOSPACE
+                    else -> Typeface.SANS_SERIF
+                }
+            }
+        }
+
+        private fun createSystemFontWithFallback(vararg names: String): Typeface {
+            val baseDefault = Typeface.DEFAULT
+            for (name in names) {
+                try {
+                    val tf = Typeface.create(name, Typeface.NORMAL)
+                    if (tf != null && tf != baseDefault) return tf
+                } catch (_: Throwable) {
+                }
+            }
+            return Typeface.SANS_SERIF
+        }
+
+        fun loadFontFromBase64(context: Context, rawBase64: String): Typeface? {
+            return try {
+                val cleaned = rawBase64.substringAfter("base64,", rawBase64).trim()
+                if (cleaned.isEmpty()) return null
+                val digest = MessageDigest.getInstance("SHA-256")
+                    .digest(cleaned.toByteArray(Charsets.UTF_8))
+                    .take(8)
+                    .joinToString("") { "%02x".format(it) }
+                val cacheKey = "b64_$digest"
+                fontCache[cacheKey]?.let { return it }
+                val dir = File(context.cacheDir, "console_fonts").apply { if (!exists()) mkdirs() }
+                val outFile = File(dir, "theme_$digest.ttf")
+                if (!outFile.exists() || outFile.length() == 0L) {
+                    val bytes = Base64.decode(cleaned, Base64.DEFAULT)
+                    if (bytes.size < 1024) return null
+                    outFile.writeBytes(bytes)
+                }
+                val tf = Typeface.createFromFile(outFile) ?: return null
+                if (fontCache.size > 10) fontCache.clear()
+                fontCache[cacheKey] = tf
+                tf
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun userFontFile(context: Context): File {
+            val dir = File(context.filesDir, "console_fonts").apply { if (!exists()) mkdirs() }
+            return File(dir, "user_custom_font.ttf")
+        }
+
+        fun loadUserFontTypeface(context: Context): Typeface? {
+            return try {
+                val file = userFontFile(context)
+                if (!file.exists() || file.length() < 1024L) return null
+                val key = "user_${file.lastModified()}_${file.length()}"
+                fontCache[key]?.let { return it }
+                val tf = Typeface.createFromFile(file) ?: return null
+                fontCache.keys.filter { it.startsWith("user_") }.toList().forEach { fontCache.remove(it) }
+                fontCache[key] = tf
+                tf
+            } catch (_: Throwable) {
+                null
+            }
+        }
+
+        fun clearUserFontCache() {
+            fontCache.keys.filter { it.startsWith("user_") }.toList().forEach { fontCache.remove(it) }
         }
 
         fun forMode(isDark: Boolean, style: Int = STYLE_MATTE): ConsoleThemePalette {

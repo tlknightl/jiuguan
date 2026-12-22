@@ -41,26 +41,28 @@ object ModeFxConstants {
     const val EYE_TONE_PAPER = 1
     const val EYE_TONE_SAGE = 2
     const val EYE_TONE_NIGHT = 3
+    const val EYE_TONE_CUSTOM = 4
 
-    fun toneLabel(tone: Int): String = when (tone) {
-        EYE_TONE_PAPER -> "纸感"
-        EYE_TONE_SAGE -> "柔绿"
-        EYE_TONE_NIGHT -> "夜柔"
-        else -> "暖黄"
+    fun toneLabel(tone: Int, cfg: ConsoleEyeCareConfig? = null): String {
+        val c = cfg ?: ConsoleEyeCareConfig.defaults()
+        return c.specForTone(tone).label
     }
 
-    fun computeEyeCareColor(enabled: Boolean, tone: Int, intensityPercent: Int): Int {
+    fun computeEyeCareColor(
+        enabled: Boolean,
+        tone: Int,
+        intensityPercent: Int,
+        cfg: ConsoleEyeCareConfig? = null,
+        customColorOverride: Int? = null
+    ): Int {
         if (!enabled) return Color.TRANSPARENT
         val clamped = intensityPercent.coerceIn(0, 100)
         if (clamped <= 0) return Color.TRANSPARENT
-        val maxAlpha = if (tone == EYE_TONE_NIGHT) 0.52f else 0.40f
-        val alpha = (clamped / 100f * maxAlpha * 255f).toInt().coerceIn(0, 255)
-        return when (tone) {
-            EYE_TONE_PAPER -> Color.argb(alpha, 240, 220, 178)
-            EYE_TONE_SAGE -> Color.argb(alpha, 172, 228, 184)
-            EYE_TONE_NIGHT -> Color.argb(alpha, 168, 102, 42)
-            else -> Color.argb(alpha, 255, 192, 92)
-        }
+        val c = cfg ?: ConsoleEyeCareConfig.defaults()
+        val spec = c.specForTone(tone)
+        val baseRgb = if (tone == EYE_TONE_CUSTOM && customColorOverride != null) customColorOverride else spec.color
+        val alpha = (clamped / 100f * spec.maxAlpha.coerceIn(0.10f, 0.65f) * 255f).toInt().coerceIn(0, 255)
+        return Color.argb(alpha, Color.red(baseRgb), Color.green(baseRgb), Color.blue(baseRgb))
     }
 
     fun withAlpha(color: Int, factor: Float): Int {
