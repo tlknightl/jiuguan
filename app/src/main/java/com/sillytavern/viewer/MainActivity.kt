@@ -5855,22 +5855,6 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
                 win.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_ADJUST_RESIZE)
                 attachEyeCareOverlay(win)
             }
-            layoutSettingsRoot.addOnLayoutChangeListener { v, _, _, _, _, _, _, _, _ ->
-                val targetH = v.height
-                val lp = viewConsoleAmbientFx.layoutParams
-                if (targetH > 0 && lp.height != targetH) {
-                    lp.height = targetH
-                    viewConsoleAmbientFx.layoutParams = lp
-                }
-            }
-            layoutSettingsRoot.post {
-                val targetH = layoutSettingsRoot.height
-                val lp = viewConsoleAmbientFx.layoutParams
-                if (targetH > 0 && lp.height != targetH) {
-                    lp.height = targetH
-                    viewConsoleAmbientFx.layoutParams = lp
-                }
-            }
 
             fun updateSheetScrollHeight(imeBottomPx: Int = 0) {
                 val contentHeight = scrollSettingsBody.getChildAt(0)?.height ?: 0

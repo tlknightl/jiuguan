@@ -1288,7 +1288,7 @@
     <com.sillytavern.viewer.ConsoleAmbientFxView
         android:id="@+id/viewConsoleAmbientFx"
         android:layout_width="match_parent"
-        android:layout_height="1dp"
+        android:layout_height="match_parent"
         android:visibility="gone" />
 
 </FrameLayout>
