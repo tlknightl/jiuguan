@@ -4191,7 +4191,7 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         val decor = targetWindow?.decorView as? ViewGroup ?: return
         var overlay = decor.findViewWithTag<View>(EYE_CARE_OVERLAY_TAG)
         if (overlay == null) {
-            overlay = View(this).apply {
+            overlay = EyeCareTintOverlayView(this).apply {
                 tag = EYE_CARE_OVERLAY_TAG
                 isClickable = false
                 isFocusable = false
@@ -5107,7 +5107,14 @@ class MainActivity : AppCompatActivity(), SensorEventListener {
         applyConsoleTypography(layoutSettingsRoot, palette, R.id.tvConsoleEasterEgg, R.id.tvCurrentSiteUrl)
 
         val createdDialog = AppCompatDialog(sheetCtx, getBottomSheetThemeResId())
-        createdDialog.setContentView(dialogView)
+        createdDialog.setContentView(
+            dialogView,
+            FrameLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT,
+                ViewGroup.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM
+            )
+        )
         createdDialog.setCancelable(!isFirstLaunch)
         createdDialog.setCanceledOnTouchOutside(!isFirstLaunch)
 

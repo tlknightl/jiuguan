@@ -98,6 +98,26 @@ object ModeFxConstants {
 }
 
 /**
+ * 纯色护眼滤镜层：仅在父容器第二遍 EXACTLY 测量时贴合实际窗口尺寸，
+ * 避免挂载到 WRAP_CONTENT 弹窗的 decorView 时把弹窗撑到全屏高并把面板顶起。
+ */
+class EyeCareTintOverlayView(context: Context) : View(context) {
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val w = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) {
+            MeasureSpec.getSize(widthMeasureSpec)
+        } else {
+            0
+        }
+        val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+            MeasureSpec.getSize(heightMeasureSpec)
+        } else {
+            0
+        }
+        setMeasuredDimension(w, h)
+    }
+}
+
+/**
  * 标题栏旁的迷你能量指示器（支持 `targetFps` 满帧 VSYNC 或限帧、`staticOnly` 静态常亮、`gaugeBarCount` 格数自定义）。
  */
 class ConsoleGaugeView @JvmOverloads constructor(
@@ -779,6 +799,21 @@ class ModeBurstOverlayView(
         isFocusable = false
         importantForAccessibility = IMPORTANT_FOR_ACCESSIBILITY_NO
         setLayerType(LAYER_TYPE_HARDWARE, null)
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        // 避免挂载到 WRAP_CONTENT 控制台弹窗 decorView 时因 getDefaultSize 返回 AT_MOST 上限而把窗口撑成全屏高
+        val w = if (MeasureSpec.getMode(widthMeasureSpec) == MeasureSpec.EXACTLY) {
+            MeasureSpec.getSize(widthMeasureSpec)
+        } else {
+            0
+        }
+        val h = if (MeasureSpec.getMode(heightMeasureSpec) == MeasureSpec.EXACTLY) {
+            MeasureSpec.getSize(heightMeasureSpec)
+        } else {
+            0
+        }
+        setMeasuredDimension(w, h)
     }
 
     fun startBurst() {
